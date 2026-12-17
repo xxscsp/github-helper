@@ -100,7 +100,7 @@ test('无效前缀只在设置页列出，activity 页不提示且 verbose 记�
   assert.ok(plugin.logs.some(([, message]) => String(message).includes('ftp://bad.example')));
 });
 
-test('前缀探测：单个前缀 3 秒超时后换下一个', async () => {
+test('前缀探测：单个前缀 5 秒超时后换下一个', async () => {
   const plugin = loadPlugin(
     async (opts) => {
       if (opts.url.startsWith('https://slow.example/')) {
@@ -114,14 +114,14 @@ test('前缀探测：单个前缀 3 秒超时后换下一个', async () => {
   plugin.view('prefix-status').init(makeCtx());
   plugin.clock.advance(0);
   await waitFor(() => plugin.calls.length === 2, 2000, '两个前缀开始探测');
-  plugin.clock.advance(3000);
+  plugin.clock.advance(5000);
   await waitFor(() => plugin.writes.some((entry) => entry.key === 'prefixes:v1'), 2000, '探测结束写入');
 
   const state = plugin.probeState();
   assert.equal(state.best, 'https://fast.example');
   assert.deepEqual(state.order, ['https://fast.example']);
   assert.deepEqual(state.failed, ['https://slow.example']);
-  assert.equal(state.reasons['https://slow.example'], '超时 3 秒');
+  assert.equal(state.reasons['https://slow.example'], '超时 5 秒');
 });
 
 test('前缀探测并发上限 3，全部失败时直连', async () => {
@@ -137,9 +137,9 @@ test('前缀探测并发上限 3，全部失败时直连', async () => {
   await delay(20);
   assert.equal(plugin.calls.length, 3, '不应超过 3 个并发');
 
-  plugin.clock.advance(3000);
+  plugin.clock.advance(5000);
   await waitFor(() => plugin.calls.length === 5, 2000, '第二批探测');
-  plugin.clock.advance(3000);
+  plugin.clock.advance(5000);
   await waitFor(() => plugin.writes.some((entry) => entry.key === 'prefixes:v1'), 2000, '全部超时写入');
 
   const state = plugin.probeState();

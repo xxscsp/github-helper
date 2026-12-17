@@ -2,7 +2,7 @@
 
 // GitHub 仓库检索 + 下载前缀探测。
 //
-// - main 负责探测前缀（单个 3 秒超时、并发上限 3），把选优结果写进 flux.storage；
+// - main 负责探测前缀（单个 5 秒超时、并发上限 3），把选优结果写进 flux.storage；
 // - resolve.js 只读缓存改写下载 URL，探测不在 resolver 里做（那里没有 timers）；
 // - 视图里的下载动作一律传原始 GitHub URL，由 resolver 统一拼前缀，避免双重前缀。
 
@@ -12,7 +12,7 @@ var PER_PAGE_MIN = 10;
 var PER_PAGE_MAX = 50;
 var DEFAULT_PER_PAGE = 20;
 var DEFAULT_PROBE_URL = 'https://raw.githubusercontent.com/github/gitignore/main/Node.gitignore';
-var PROBE_TIMEOUT_MS = 3000;
+var PROBE_TIMEOUT_MS = 5000;
 var PROBE_CONCURRENCY = 3;
 // Releases 响应包含全部资产元数据，单页 50 条在慢网络下会超过 flux.fetch 的 10 秒上限。
 var RELEASES_API_PER_PAGE = 10;
@@ -224,7 +224,7 @@ function probeOne(prefix, probeUrl) {
     var timer = flux.timers.setTimeout(function () {
       if (settled) return;
       settled = true;
-      resolve({ ok: false, reason: '超时 3 秒', ms: PROBE_TIMEOUT_MS });
+      resolve({ ok: false, reason: '超时 5 秒', ms: PROBE_TIMEOUT_MS });
     }, PROBE_TIMEOUT_MS);
 
     function finish(result) {
