@@ -7,7 +7,7 @@
 // - 视图里的下载动作一律传原始 GitHub URL，由 resolver 统一拼前缀，避免双重前缀。
 
 var API_ROOT = 'https://api.github.com';
-var USER_AGENT = 'fluxdown-git-download';
+var USER_AGENT = 'fluxdown-github-helper';
 var PER_PAGE_MIN = 10;
 var PER_PAGE_MAX = 50;
 var DEFAULT_PER_PAGE = 20;

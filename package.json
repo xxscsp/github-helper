@@ -1,5 +1,5 @@
 {
-  "name": "fluxdown-git-download",
+  "name": "github-helper",
   "private": true,
   "version": "0.2.0",
   "scripts": {

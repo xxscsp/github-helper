@@ -11,12 +11,12 @@
 
 var STORE_KEY = 'prefixes:v1';
 var DEFAULT_PROBE_URL = 'https://raw.githubusercontent.com/github/gitignore/main/Node.gitignore';
-var USER_AGENT = 'fluxdown-git-download';
+var USER_AGENT = 'fluxdown-github-helper';
 
 function log(text) {
   try {
     if (flux.settings && (flux.settings.verbose === true || flux.settings.verbose === 'true')) {
-      flux.logger.info('[git-download] ' + text);
+      flux.logger.info('[github-helper] ' + text);
     }
   } catch (err) {
     // 日志不可用不影响解析。

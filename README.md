@@ -1,4 +1,4 @@
-# GitHub 仓库检索与加速（fluxdown@git-download）
+# GitHub 仓库检索与加速（github-helper）
 
 FluxDown 插件：关键词搜索 GitHub 仓库，或直接粘贴仓库地址读取全部 Release；源码包与 Release 资产交给 FluxDown 下载时，可按顺序套用多个下载前缀。
 
@@ -44,7 +44,7 @@ FluxDown 插件：关键词搜索 GitHub 仓库，或直接粘贴仓库地址读
 
 ```sh
 npm test                 # node --test，注入假 flux，不联网
-npm run pack             # 生成 dist/git-download-0.2.0.fxplug（manifest.json / main.js / resolve.js 在包根）
+npm run pack             # 生成 dist/github-helper-0.2.0.fxplug（manifest.json / main.js / resolve.js 在包根）
 npm run validate         # npx --package fluxdown-plugin-sdk fluxdown-plugin validate .
 ```
 
@@ -55,11 +55,11 @@ npm run validate         # npx --package fluxdown-plugin-sdk fluxdown-plugin val
 ## 发布
 
 1. 改 `manifest.json` 的 `version`（严格 `MAJOR.MINOR.PATCH`，必须高于已发布版本）。
-2. `npm run pack`，得到 `dist/git-download-<version>.fxplug`。
+2. `npm run pack`，得到 `dist/github-helper-<version>.fxplug`。
 3. 在 FluxDown 插件索引仓库的 `registry.json` 里登记一次：
 
    ```json
-   { "id": "fluxdown@git-download", "repo": "<owner>/<repo>", "tags": ["github", "search"] }
+   { "id": "fluxdown@github-helper", "repo": "<owner>/<repo>", "tags": ["github", "search"] }
    ```
 
 4. 建一个公开 GitHub Release（不是草稿、不是预发布，标记为 Latest），只挂这一个 `.fxplug` 附件。之后每个版本只需发新 Release，索引会按小时自动收录。

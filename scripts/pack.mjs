@@ -132,7 +132,7 @@ const manifestText = await readFile(path.join(root, 'manifest.json'), 'utf8');
 const manifest = JSON.parse(manifestText);
 const mainText = await readFile(path.join(root, 'main.js'), 'utf8');
 const resolveText = await readFile(path.join(root, 'resolve.js'), 'utf8');
-const fileName = `git-download-${manifest.version}.fxplug`;
+const fileName = `github-helper-${manifest.version}.fxplug`;
 
 const files = [
   { name: 'manifest.json', data: manifestText },
