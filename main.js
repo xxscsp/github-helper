@@ -1756,6 +1756,12 @@ function detailNodes(state) {
   var detail = state.detail || {};
   var children = [];
   var refFields = detailRefFields(detail);
+  var repoUrl = 'https://github.com/' + (detail.repo && detail.repo.fullName ? detail.repo.fullName : '');
+  // 插件没有剪贴板/外部浏览器接口，只能给可点的 link + 可手动选中的 code。
+  children.push(
+    h('link', { key: 'repoLink', text: '在 GitHub 打开', href: repoUrl }),
+    h('code', { key: 'repoAddress', text: repoUrl }),
+  );
   children.push(
     h(
       'stack',

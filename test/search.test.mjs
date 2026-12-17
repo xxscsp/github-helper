@@ -336,7 +336,18 @@ test('检索仓库首帧先渲染源码骨架与资产占位行', async () => {
   assert.equal(find(tree, (n) => n.k === 'heading' && n.p.text === 'zerx-lab/FluxDown'), null, '详情不再显示仓库标题');
   const detailCard = find(tree, (n) => n.p.key === 'detailCard');
   assert.ok(detailCard, '详情主体是一张卡');
-  assert.equal(detailCard.c[0].p.key, 'sourceRow', '源码行是详情卡第一行');
+  const link = find(detailCard, (n) => n.k === 'link');
+  assert.equal(link.p.key, 'repoLink');
+  assert.equal(link.p.text, '在 GitHub 打开');
+  assert.equal(link.p.href, 'https://github.com/zerx-lab/FluxDown');
+  const address = find(detailCard, (n) => n.k === 'code');
+  assert.equal(address.p.key, 'repoAddress');
+  assert.equal(address.p.text, 'https://github.com/zerx-lab/FluxDown');
+  assert.deepEqual(
+    Array.from(detailCard.c.slice(0, 3), (child) => child.p.key),
+    ['repoLink', 'repoAddress', 'sourceRow'],
+    '链接与地址在最上面，源码行紧随其后',
+  );
   assert.ok(find(detailCard, (n) => n.p.key === 'sourceRow'), '源码行在详情卡内');
   assert.equal(find(detailCard, (n) => n.p.key === 'sourceLabel'), null, '不再显示「源码」标签文字');
   assert.equal(find(detailCard, (n) => n.p.key === 'sourceZip'), null, '不再有独立的源码下载按钮');
@@ -710,7 +721,10 @@ test('仓库详情默认选中第一个标签并显示该 Release 资产表', as
   assert.equal(find(tree, (n) => n.p.key === 'pager'), null, '没有分页');
   assert.equal(find(tree, (n) => n.p.key === 'more'), null, '没有加载更多');
   const detailCard = find(tree, (n) => n.p.key === 'detailCard');
-  assert.equal(detailCard.c[0].p.key, 'sourceRow');
+  assert.equal(detailCard.c[0].p.key, 'repoLink');
+  assert.equal(detailCard.c[0].p.href, 'https://github.com/zerx-lab/FluxDown');
+  assert.equal(detailCard.c[1].p.key, 'repoAddress');
+  assert.equal(detailCard.c[1].p.text, 'https://github.com/zerx-lab/FluxDown');
   assert.equal(find(detailCard, (n) => n.p.key === 'refKind').p.value, 'tags');
   assert.equal(find(detailCard, (n) => n.p.key === 'refVersion').p.value, 'v1.2.0');
 
