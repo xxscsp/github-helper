@@ -430,6 +430,13 @@ async function runProbe() {
   var startedAt = Date.now();
   var settings = readSettings();
   var parsed = parsePrefixes(settings.prefixesRaw);
+  if (parsed.invalid.length) {
+    var ignored = [];
+    for (var n = 0; n < parsed.invalid.length; n += 1) {
+      ignored.push(parsed.invalid[n].line + ' — ' + parsed.invalid[n].reason);
+    }
+    logDebug(settings, '[prefix] ignored ' + parsed.invalid.length + ' line(s): ' + ignored.join('; '));
+  }
   logDebug(settings, '[probe] start prefixes=' + parsed.prefixes.length);
   prefixSignature = signatureOf(settings);
   prefixState.prefixes = parsed.prefixes;
@@ -1613,16 +1620,6 @@ function prefixStatusNodes() {
   if (settings.probeEnabled && !prefixState.probing && prefixState.checkedAt && !prefixState.best) {
     nodes.push(
       h('callout', { key: 'prefixWarning', text: '全部前缀不可用，已直连 GitHub。', tone: 'warning', title: '下载前缀' }),
-    );
-  }
-  if (parsed.invalid.length) {
-    nodes.push(
-      h('callout', {
-        key: 'prefixInvalid',
-        text: '设置里有 ' + parsed.invalid.length + ' 行无效前缀已被忽略（非 http(s) 或超过 512 字符），详情见「下载前缀状态」。',
-        tone: 'warning',
-        title: '下载前缀',
-      }),
     );
   }
   return nodes;

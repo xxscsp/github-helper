@@ -69,6 +69,35 @@ test('前缀解析：去重、去尾斜杠、忽略注释与非法行', async ()
   assert.match(text, /下列行已被忽略/);
 });
 
+test('无效前缀只在设置页列出，activity 页不提示且 verbose 记录', async () => {
+  const plugin = loadPlugin(ok, {
+    prefixes: 'https://p.example\nftp://bad.example',
+    probeEnabled: false,
+    verbose: true,
+  });
+
+  const search = plugin.view('search');
+  const searchTree = search.render(search.init(makeCtx()));
+  validateTree(searchTree);
+  const searchText = collectText(searchTree).join(' ');
+  assert.doesNotMatch(searchText, /无效前缀/);
+  assert.doesNotMatch(searchText, /行无效前缀已被忽略/);
+
+  const status = plugin.view('prefix-status');
+  const statusTree = status.render(status.init(makeCtx()));
+  validateTree(statusTree);
+  const statusText = collectText(statusTree).join(' ');
+  assert.match(statusText, /下列行已被忽略：ftp:\/\/bad\.example — 不是 http\(s\) URL/);
+
+  plugin.clock.advance(0);
+  await waitFor(
+    () => plugin.logs.some(([, message]) => String(message).includes('[prefix] ignored 1 line(s)')),
+    2000,
+    '无效前缀 verbose 日志',
+  );
+  assert.ok(plugin.logs.some(([, message]) => String(message).includes('ftp://bad.example')));
+});
+
 test('前缀探测：单个前缀 3 秒超时后换下一个', async () => {
   const plugin = loadPlugin(
     async (opts) => {
