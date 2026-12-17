@@ -189,7 +189,7 @@ test('关键词搜索：表格行、分页与 stars/help-wanted 排序参数', a
   assert.equal(table.p.rows[1].forks, '1');
   assert.deepEqual(
     Array.from(table.p.rowActions, (action) => ({ id: action.id, label: action.label })),
-    [{ id: 'view', label: '查看仓库' }],
+    [{ id: 'view', label: '检索仓库' }],
   );
   assert.equal(find(tree, (n) => n.p.key === 'sortHint'), null);
   assert.equal(find(tree, (n) => n.p.key === 'status'), null);
@@ -249,7 +249,7 @@ test('设置里的默认排序生效', async () => {
   assert.ok(searchUrl(plugin.calls).url.includes('sort=stars'));
 });
 
-test('搜索结果行只有一个「查看仓库」动作并直接进入详情', async () => {
+test('搜索结果行只有一个「检索仓库」动作并直接进入详情', async () => {
   let repoInfoCalls = 0;
   const plugin = loadPlugin(
     async (opts) => {
@@ -271,7 +271,7 @@ test('搜索结果行只有一个「查看仓库」动作并直接进入详情',
   const table = find(tree, (n) => n.k === 'table' && n.p.key === 'results');
   assert.deepEqual(
     Array.from(table.p.rowActions, (action) => ({ id: action.id, label: action.label })),
-    [{ id: 'view', label: '查看仓库' }],
+    [{ id: 'view', label: '检索仓库' }],
   );
   const text = collectText(tree).join(' ');
   assert.doesNotMatch(text, /下载源码 zip/);
@@ -299,7 +299,7 @@ test('搜索结果行只有一个「查看仓库」动作并直接进入详情',
   assert.equal(find(tree, (n) => n.k === 'tabs').p.value, 'repo');
 });
 
-test('查看仓库首帧先渲染源码骨架与资产占位行', async () => {
+test('检索仓库首帧先渲染源码骨架与资产占位行', async () => {
   let resolveReleases;
   const plugin = loadPlugin(
     async (opts) => {
@@ -358,7 +358,7 @@ test('查看仓库首帧先渲染源码骨架与资产占位行', async () => {
   assert.equal(assets.p.rows[0].key, 'source-zip');
 });
 
-test('查看仓库命中缓存时不再 fetch', async () => {
+test('检索仓库命中缓存时不再 fetch', async () => {
   let releaseCalls = 0;
   const plugin = loadPlugin(
     async (opts) => {
@@ -1161,4 +1161,110 @@ test('status 0 重试仍失败时报告超时且不再降级请求', async () =>
     value: 'zerx-lab/FluxDown',
   });
   assert.equal(releaseAttempts, 4, '失败的 Release 结果不写缓存，重新打开会再请求');
+});
+
+const WATCHER_PAYLOAD = {
+  total_count: 2,
+  items: [
+    {
+      full_name: 'lonnnnnng/fluxdown',
+      owner: { login: 'lonnnnnng' },
+      stargazers_count: 3,
+      watchers_count: 12,
+      forks_count: 1,
+      language: 'Rust',
+      updated_at: '2026-11-01T10:00:00Z',
+    },
+    {
+      full_name: 'zerx-lab/FluxDown',
+      owner: { login: 'zerx-lab' },
+      stargazers_count: 1234,
+      watchers_count: 4321,
+      forks_count: 250,
+      language: 'Rust',
+      updated_at: '2026-12-01T10:00:00Z',
+    },
+  ],
+};
+
+test('排序映射：watching 只重排本页且不发请求，其余走 sort 参数', async () => {
+  const plugin = loadPlugin(
+    async (opts) => {
+      if (opts.url.includes('/search/repositories')) return jsonResponse(200, WATCHER_PAYLOAD);
+      return jsonResponse(404, { message: 'not found' });
+    },
+    { prefixes: '' },
+  );
+  const view = plugin.view('search');
+  const state = await view.init(makeCtx());
+  await event(plugin, view, state, { node: 'root/toolbar/q', type: 'submit', value: 'fluxdown' });
+
+  let tree = view.render(state);
+  let table = find(tree, (n) => n.k === 'table' && n.p.key === 'results');
+  assert.deepEqual(
+    Array.from(table.p.rows, (row) => row.key),
+    ['lonnnnnng/fluxdown', 'zerx-lab/FluxDown'],
+  );
+
+  const callsBefore = plugin.calls.length;
+  await event(plugin, view, state, { node: 'root/toolbar/sort', type: 'change', value: 'watching' });
+  assert.equal(plugin.calls.length, callsBefore, '切换 Watching 不重新请求');
+  tree = view.render(state);
+  table = find(tree, (n) => n.k === 'table' && n.p.key === 'results');
+  assert.deepEqual(
+    Array.from(table.p.rows, (row) => row.key),
+    ['zerx-lab/FluxDown', 'lonnnnnng/fluxdown'],
+    '按 watchers 降序重排当前页',
+  );
+  assert.equal(state.repos[0].fullName, 'lonnnnnng/fluxdown', '不改动 state.repos 原始顺序');
+  assert.deepEqual(
+    Array.from(table.p.columns, (column) => column.title),
+    ['仓库', '作者', 'Stars', 'Watching', 'Forks', '语言', '更新'],
+  );
+
+  await event(plugin, view, state, { node: 'root/toolbar/q', type: 'submit', value: 'fluxdown' });
+  const watchingUrl = searchUrl(plugin.calls.slice(-1));
+  assert.ok(!watchingUrl.url.includes('sort='), 'Watching 期间请求按相关度，不带 sort 参数');
+
+  await event(plugin, view, state, { node: 'root/toolbar/sort', type: 'change', value: 'stars' });
+  assert.ok(searchUrl(plugin.calls.slice(-1)).url.includes('sort=stars'));
+  await event(plugin, view, state, { node: 'root/toolbar/sort', type: 'change', value: 'forks' });
+  assert.ok(searchUrl(plugin.calls.slice(-1)).url.includes('sort=forks'));
+  await event(plugin, view, state, { node: 'root/toolbar/sort', type: 'change', value: 'updated' });
+  assert.ok(searchUrl(plugin.calls.slice(-1)).url.includes('sort=updated'));
+  await event(plugin, view, state, { node: 'root/toolbar/sort', type: 'change', value: 'help-wanted' });
+  assert.ok(searchUrl(plugin.calls.slice(-1)).url.includes('sort=help-wanted-issues'));
+});
+
+test('作者/语言筛选拼进 q 限定符，缓存 key 区分并清空后重搜', async () => {
+  const plugin = makeSearchPlugin();
+  const view = plugin.view('search');
+  const state = await view.init(makeCtx());
+
+  await event(plugin, view, state, { node: 'root/toolbar/ownerFilter', type: 'change', value: 'zerx' });
+  await event(plugin, view, state, { node: 'root/toolbar/languageFilter', type: 'change', value: 'Rust' });
+  assert.equal(plugin.calls.filter((call) => call.url.includes('/search/repositories')).length, 0, '未搜索前不发请求');
+  assert.equal(state.q, '', '筛选输入不覆盖关键词');
+
+  await event(plugin, view, state, { node: 'root/toolbar/q', type: 'submit', value: 'fluxdown' });
+  const filtered = searchUrl(plugin.calls);
+  assert.equal(decodeURIComponent(filtered.url).includes('q=fluxdown user:zerx language:Rust'), true);
+  assert.equal(state.page, 1);
+
+  const searchCalls = () => plugin.calls.filter((call) => call.url.includes('/search/repositories')).length;
+  const afterFirst = searchCalls();
+  await event(plugin, view, state, { node: 'root/toolbar/q', type: 'submit', value: 'fluxdown' });
+  assert.equal(searchCalls(), afterFirst, '同筛选条件命中缓存');
+
+  await event(plugin, view, state, { node: 'root/toolbar/ownerFilter', type: 'change', value: '' });
+  assert.equal(searchCalls(), afterFirst + 1, '清空作者后按原查询重搜');
+  const requery = decodeURIComponent(searchUrl(plugin.calls.slice(-1)).url);
+  assert.ok(requery.includes('q=fluxdown language:Rust'));
+  assert.ok(!requery.includes('user:'), '清空后不带作者限定符');
+
+  await event(plugin, view, state, { node: 'root/toolbar/languageFilter', type: 'change', value: '' });
+  assert.equal(searchCalls(), afterFirst + 2);
+  const plain = decodeURIComponent(searchUrl(plugin.calls.slice(-1)).url);
+  assert.ok(plain.includes('q=fluxdown'));
+  assert.ok(!plain.includes('language:'));
 });
