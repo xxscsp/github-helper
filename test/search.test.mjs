@@ -300,6 +300,39 @@ test('搜索结果行只有一个「检索仓库」动作并直接进入详情',
   assert.equal(find(tree, (n) => n.k === 'tabs').p.value, 'repo');
 });
 
+test('结果表格单击行（table select）直接进入仓库详情', async () => {
+  const plugin = loadPlugin(
+    async (opts) => {
+      if (opts.url.includes('/search/repositories')) return jsonResponse(200, SEARCH_PAYLOAD);
+      if (opts.url.includes('/releases?')) return jsonResponse(200, []);
+      return jsonResponse(404, { message: 'not found' });
+    },
+    { prefixes: '' },
+  );
+  const view = plugin.view('search');
+  const state = await view.init(makeCtx());
+  await event(plugin, view, state, { node: 'root/toolbar/q', type: 'submit', value: 'fluxdown' });
+
+  const returned = view.event(state, { node: 'root/results', type: 'select', key: 'lonnnnnng/fluxdown' });
+  assert.equal(typeof returned?.then, 'undefined', 'event 不能返回 Promise');
+  assert.equal(state.tab, 'repo', '切到仓库地址页');
+  assert.equal(state.repoInput, 'https://github.com/lonnnnnng/fluxdown', '填入完整仓库地址');
+  assert.equal(state.mode, 'detail');
+  assert.equal(state.detail.repo.fullName, 'lonnnnnng/fluxdown');
+  assert.equal(state.detail.repo.defaultBranch, 'master', '沿用该行的默认分支');
+  assert.equal(plugin.calls.filter((call) => call.url.includes('/search/repositories')).length, 1, '不重复搜索');
+  await flushTimers(plugin);
+  await waitFor(() => state.detail.loading === false, 1000, 'Releases 加载完成');
+  const tree = view.render(state);
+  validateTree(tree);
+  assert.equal(find(tree, (n) => n.k === 'tabs').p.value, 'repo');
+  assert.equal(find(tree, (n) => n.p.key === 'repoInput').p.value, 'https://github.com/lonnnnnng/fluxdown');
+
+  await event(plugin, view, state, { node: 'root/tabs', type: 'change', value: 'search' });
+  await event(plugin, view, state, { node: 'root/results', type: 'select', key: 'missing/repo' });
+  assert.equal(state.tab, 'search', '未知行 key 不切页');
+});
+
 test('检索仓库首帧先渲染源码骨架与资产占位行', async () => {
   let resolveReleases;
   const plugin = loadPlugin(
@@ -336,18 +369,9 @@ test('检索仓库首帧先渲染源码骨架与资产占位行', async () => {
   assert.equal(find(tree, (n) => n.k === 'heading' && n.p.text === 'zerx-lab/FluxDown'), null, '详情不再显示仓库标题');
   const detailCard = find(tree, (n) => n.p.key === 'detailCard');
   assert.ok(detailCard, '详情主体是一张卡');
-  const link = find(detailCard, (n) => n.k === 'link');
-  assert.equal(link.p.key, 'repoLink');
-  assert.equal(link.p.text, '在 GitHub 打开');
-  assert.equal(link.p.href, 'https://github.com/zerx-lab/FluxDown');
-  const address = find(detailCard, (n) => n.k === 'code');
-  assert.equal(address.p.key, 'repoAddress');
-  assert.equal(address.p.text, 'https://github.com/zerx-lab/FluxDown');
-  assert.deepEqual(
-    Array.from(detailCard.c.slice(0, 3), (child) => child.p.key),
-    ['repoLink', 'repoAddress', 'sourceRow'],
-    '链接与地址在最上面，源码行紧随其后',
-  );
+  assert.equal(find(tree, (n) => n.k === 'link'), null, '详情卡不再有外链节点');
+  assert.equal(find(tree, (n) => n.k === 'code'), null, '详情卡不再有代码块节点');
+  assert.equal(detailCard.c[0].p.key, 'sourceRow', '源码行是详情卡第一行');
   assert.ok(find(detailCard, (n) => n.p.key === 'sourceRow'), '源码行在详情卡内');
   assert.equal(find(detailCard, (n) => n.p.key === 'sourceLabel'), null, '不再显示「源码」标签文字');
   assert.equal(find(detailCard, (n) => n.p.key === 'sourceZip'), null, '不再有独立的源码下载按钮');
@@ -721,10 +745,7 @@ test('仓库详情默认选中第一个标签并显示该 Release 资产表', as
   assert.equal(find(tree, (n) => n.p.key === 'pager'), null, '没有分页');
   assert.equal(find(tree, (n) => n.p.key === 'more'), null, '没有加载更多');
   const detailCard = find(tree, (n) => n.p.key === 'detailCard');
-  assert.equal(detailCard.c[0].p.key, 'repoLink');
-  assert.equal(detailCard.c[0].p.href, 'https://github.com/zerx-lab/FluxDown');
-  assert.equal(detailCard.c[1].p.key, 'repoAddress');
-  assert.equal(detailCard.c[1].p.text, 'https://github.com/zerx-lab/FluxDown');
+  assert.equal(detailCard.c[0].p.key, 'sourceRow');
   assert.equal(find(detailCard, (n) => n.p.key === 'refKind').p.value, 'tags');
   assert.equal(find(detailCard, (n) => n.p.key === 'refVersion').p.value, 'v1.2.0');
 

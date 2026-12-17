@@ -1756,12 +1756,6 @@ function detailNodes(state) {
   var detail = state.detail || {};
   var children = [];
   var refFields = detailRefFields(detail);
-  var repoUrl = 'https://github.com/' + (detail.repo && detail.repo.fullName ? detail.repo.fullName : '');
-  // 插件没有剪贴板/外部浏览器接口，只能给可点的 link + 可手动选中的 code。
-  children.push(
-    h('link', { key: 'repoLink', text: '在 GitHub 打开', href: repoUrl }),
-    h('code', { key: 'repoAddress', text: repoUrl }),
-  );
   children.push(
     h(
       'stack',
@@ -2104,6 +2098,13 @@ function eventKey(ev) {
   return node.slice(node.lastIndexOf('/') + 1);
 }
 
+// 表格行单击与「检索仓库」按钮共用：切到仓库地址页并读取该仓库。
+function openResultRepo(state, repo) {
+  state.repoInput = 'https://github.com/' + repo.fullName;
+  if (prefixState.probing) logDebug(readSettings(), '[probe] in-flight, user request queued');
+  openRepo(state, repo.fullName, repo.branch, repo);
+}
+
 function handleEvent(state, ev) {
   try {
     if (!ev || typeof ev.node !== 'string') return;
@@ -2189,9 +2190,14 @@ function handleEvent(state, ev) {
     if (key === 'results' && ev.type === 'rowAction') {
       var repo = findRepo(state, ev.key);
       if (!repo || ev.action !== 'view') return;
-      state.repoInput = 'https://github.com/' + repo.fullName;
-      if (prefixState.probing) logDebug(readSettings(), '[probe] in-flight, user request queued');
-      openRepo(state, repo.fullName, repo.branch, repo);
+      openResultRepo(state, repo);
+      return;
+    }
+    // 表格单击行（宿主 select 事件，ev.key 即行 key / full_name）等同点「检索仓库」。
+    if (key === 'results' && ev.type === 'select') {
+      var selected = findRepo(state, ev.key);
+      if (!selected || state.loading) return;
+      openResultRepo(state, selected);
       return;
     }
 
