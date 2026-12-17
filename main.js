@@ -79,33 +79,15 @@ function isHttpPrefix(value) {
 
 // 每次请求前重新读取，flux.settings 在 main 里是活对象，不能在闭包里缓存。
 function normalizeSort(value) {
-  if (value === 'watching') return 'watching';
-  return value === 'stars' || value === 'updated' || value === 'forks' || value === 'help-wanted' ? value : 'best';
+  return value === 'stars' || value === 'updated' || value === 'forks' ? value : 'best';
 }
 
 function normalizeFilter(value) {
   return String(value === null || value === undefined ? '' : value).trim();
 }
 
-// GitHub 搜索限定符：作者用 user:，语言用 language:；含空格的值加引号。
-function searchQualifier(name, value) {
-  var text = normalizeFilter(value);
-  if (!text) return '';
-  if (/\s/.test(text)) return name + ':"' + text.replace(/"/g, '') + '"';
-  return name + ':' + text;
-}
-
-function buildSearchQuery(keyword, owner, language) {
-  var parts = [normalizeFilter(keyword)];
-  var ownerPart = searchQualifier('user', owner);
-  var languagePart = searchQualifier('language', language);
-  if (ownerPart) parts.push(ownerPart);
-  if (languagePart) parts.push(languagePart);
-  return parts.join(' ');
-}
-
-function searchFilterLog(owner, language) {
-  return (owner ? ' owner=' + owner : '') + (language ? ' lang=' + language : '');
+function normalizeOrder(value) {
+  return value === 'asc' ? 'asc' : 'desc';
 }
 
 function readSettings() {
@@ -719,8 +701,8 @@ function formatCount(value) {
   return String(count);
 }
 
-function searchCacheKey(keyword, owner, language, sort, page, perPage) {
-  return [keyword, owner, language, sort, String(page), String(perPage)].join('\n');
+function searchCacheKey(keyword, sort, order, page, perPage) {
+  return [keyword, sort, normalizeOrder(order), String(page), String(perPage)].join('\n');
 }
 
 function searchCacheGet(key) {
@@ -962,10 +944,10 @@ async function addDownload(url, label) {
   }
 }
 
-function searchApiUrl(keyword, sort, page, perPage, owner, language) {
-  var query = ['q=' + encodeURIComponent(buildSearchQuery(keyword, owner, language))];
-  if (sort !== 'best') query.push('sort=' + (sort === 'help-wanted' ? 'help-wanted-issues' : sort));
-  query.push('order=desc', 'per_page=' + perPage, 'page=' + page);
+function searchApiUrl(keyword, sort, order, page, perPage) {
+  var query = ['q=' + encodeURIComponent(normalizeFilter(keyword))];
+  if (sort !== 'best') query.push('sort=' + sort);
+  query.push('order=' + normalizeOrder(order), 'per_page=' + perPage, 'page=' + page);
   return API_ROOT + '/search/repositories?' + query.join('&');
 }
 
@@ -984,8 +966,8 @@ function normalizeSearchPayload(payload) {
   return { ok: true, repos: fresh, total: Number.isFinite(total) ? total : fresh.length };
 }
 
-async function fetchSearchPage(settings, keyword, sort, page, perPage, label, owner, language) {
-  var result = await apiGet(settings, searchApiUrl(keyword, sort, page, perPage, owner, language), label);
+async function fetchSearchPage(settings, keyword, sort, order, page, perPage, label) {
+  var result = await apiGet(settings, searchApiUrl(keyword, sort, order, page, perPage), label);
   if (!result.ok) return result;
   var parsed = normalizeSearchPayload(result.data || {});
   if (!parsed.ok) {
@@ -994,11 +976,11 @@ async function fetchSearchPage(settings, keyword, sort, page, perPage, label, ow
   return { ok: true, repos: parsed.repos, total: parsed.total };
 }
 
-function prefetchSearchPage(settings, keyword, sort, page, perPage, fallbackTotal, owner, language) {
-  var key = searchCacheKey(keyword, owner, language, sort, page, perPage);
+function prefetchSearchPage(settings, keyword, sort, order, page, perPage, fallbackTotal) {
+  var key = searchCacheKey(keyword, sort, order, page, perPage);
   if (searchCacheGet(key)) return Promise.resolve();
   if (searchPrefetching[key]) return searchPrefetching[key];
-  var promise = fetchSearchPage(settings, keyword, sort, page, perPage, '预取搜索第 ' + page + ' 页', owner, language)
+  var promise = fetchSearchPage(settings, keyword, sort, order, page, perPage, '预取搜索第 ' + page + ' 页')
     .then(
       function (result) {
         if (result.ok) {
@@ -1020,14 +1002,14 @@ function prefetchSearchPage(settings, keyword, sort, page, perPage, fallbackTota
   return promise;
 }
 
-function prefetchSearchNeighbors(state, settings, keyword, sort, page, owner, language) {
+function prefetchSearchNeighbors(state, settings, keyword, sort, order, page) {
   var totalPages = searchPageCount(state);
   var jobs = [];
   if (page > 1) {
-    jobs.push(prefetchSearchPage(settings, keyword, sort, page - 1, settings.perPage, state.total, owner, language));
+    jobs.push(prefetchSearchPage(settings, keyword, sort, order, page - 1, settings.perPage, state.total));
   }
   if (totalPages > page) {
-    jobs.push(prefetchSearchPage(settings, keyword, sort, page + 1, settings.perPage, state.total, owner, language));
+    jobs.push(prefetchSearchPage(settings, keyword, sort, order, page + 1, settings.perPage, state.total));
   }
   return jobs.length ? Promise.all(jobs) : Promise.resolve();
 }
@@ -1061,12 +1043,11 @@ function runSearch(state, reset, targetPage) {
   var settings = readSettings();
   var sort = normalizeSort(state.sort || settings.sort);
   state.sort = sort;
-  // Watching 只能本地重排：请求按相关度发出，展示时再按 watchers 降序。
-  var apiSort = sort === 'watching' ? 'best' : sort;
-  var owner = normalizeFilter(state.owner);
-  var language = normalizeFilter(state.language);
+  var apiSort = sort;
+  var order = normalizeOrder(state.order);
+  state.order = order;
   var page = state.page;
-  var cacheKey = searchCacheKey(keyword, owner, language, apiSort, page, settings.perPage);
+  var cacheKey = searchCacheKey(keyword, apiSort, order, page, settings.perPage);
   var cached = searchCacheGet(cacheKey);
   if (cached) {
     var hitMs = Math.max(0, Date.now() - startedAt);
@@ -1080,11 +1061,11 @@ function runSearch(state, reset, targetPage) {
       '共 ' + state.total + ' 个仓库（排序：' + sortLabel(state.sort) + '），当前第 ' + state.page + ' 页（缓存，耗时 ' + hitMs + ' ms）';
     logDebug(
       settings,
-      '[cache] search hit q=' + keyword + searchFilterLog(owner, language) + ' page=' + page + ' sort=' + apiSort + ' ' + hitMs + 'ms',
+      '[cache] search hit q=' + keyword + ' page=' + page + ' sort=' + apiSort + ' order=' + order + ' ' + hitMs + 'ms',
     );
     logDebug(
       settings,
-      '[search] total ' + (Date.now() - startedAt) + 'ms q=' + keyword + searchFilterLog(owner, language) + ' page=' + state.page + ' sort=' + apiSort + ' cache=hit',
+      '[search] total ' + (Date.now() - startedAt) + 'ms q=' + keyword + ' page=' + state.page + ' sort=' + apiSort + ' order=' + order + ' cache=hit',
     );
     refreshSearchViews();
     return;
@@ -1096,16 +1077,15 @@ function runSearch(state, reset, targetPage) {
   refreshSearchViews();
   logDebug(
     settings,
-    '[search] 触发 q=' + keyword + searchFilterLog(owner, language) + ' page=' + page + ' perPage=' + settings.perPage + ' sort=' + apiSort,
+    '[search] 触发 q=' + keyword + ' page=' + page + ' perPage=' + settings.perPage + ' sort=' + apiSort + ' order=' + order,
   );
 
-  var url = searchApiUrl(keyword, apiSort, page, settings.perPage, owner, language);
+  var url = searchApiUrl(keyword, apiSort, order, page, settings.perPage);
   var request = {
     url: url,
     keyword: keyword,
-    owner: owner,
-    language: language,
     sort: apiSort,
+    order: order,
     page: page,
     perPage: settings.perPage,
     reset: reset,
@@ -1128,16 +1108,7 @@ async function performSearch(state, request) {
   var ok = false;
   var prefetch = null;
   try {
-    var result = await fetchSearchPage(
-      settings,
-      keyword,
-      sort,
-      page,
-      request.perPage,
-      '搜索第 ' + page + ' 页',
-      request.owner,
-      request.language,
-    );
+    var result = await fetchSearchPage(settings, keyword, sort, request.order, page, request.perPage, '搜索第 ' + page + ' 页');
     if (!result.ok) {
       var failedText = result.message + elapsedSuffix(Date.now() - request.startedAt, result.status === 0 ? 'timeout' : 'error');
       state.error = failedText;
@@ -1160,7 +1131,7 @@ async function performSearch(state, request) {
         '共 ' + state.total + ' 个仓库（排序：' + sortLabel(state.sort) + '），当前第 ' + state.page + ' 页' + (state.hasNext ? '' : '（已到末页）') + elapsed;
     }
     logDebug(settings, '[search] 返回新增 ' + fresh.length + ' 行，state.repos=' + state.repos.length + '，total=' + state.total);
-    prefetch = prefetchSearchNeighbors(state, settings, keyword, sort, page, request.owner, request.language);
+    prefetch = prefetchSearchNeighbors(state, settings, keyword, sort, request.order, page);
     ok = true;
   } catch (err) {
     var catchText = '请求 GitHub 失败：' + errorText(err) + elapsedSuffix(Date.now() - request.startedAt, 'error');
@@ -1173,7 +1144,7 @@ async function performSearch(state, request) {
     else if (!ok && !request.reset && state.page > 1) state.page -= 1;
     logDebug(
       settings,
-      '[search] total ' + (Date.now() - request.startedAt) + 'ms q=' + keyword + ' page=' + state.page + ' sort=' + sort + ' cache=miss',
+      '[search] total ' + (Date.now() - request.startedAt) + 'ms q=' + keyword + ' page=' + state.page + ' sort=' + sort + ' order=' + request.order + ' cache=miss',
     );
     refreshSearchViews();
   }
@@ -1473,21 +1444,85 @@ function sortLabel(value) {
   if (value === 'stars') return '星数';
   if (value === 'updated') return '最近更新';
   if (value === 'forks') return 'Fork 数';
-  if (value === 'watching') return 'Watching（本页）';
-  if (value === 'help-wanted') return '待帮助 issue 数';
   return '最佳匹配';
+}
+
+function repoOwner(repo) {
+  return repo.owner || String(repo.fullName).split('/')[0];
+}
+
+function repoLanguage(repo) {
+  return repo.language === null || repo.language === undefined ? '' : String(repo.language);
+}
+
+function distinctRepoValues(repos, getter) {
+  var seen = {};
+  var out = [];
+  for (var i = 0; i < repos.length; i += 1) {
+    var value = getter(repos[i]);
+    // 「—」是缺省占位，不作为可选项。
+    if (!value || value === '—' || seen[value]) continue;
+    seen[value] = true;
+    out.push(value);
+  }
+  return out.sort();
+}
+
+// 本页筛选与本地重排：作者/语言下拉只作用于当前这批行，不改请求。
+function searchVisibleRepos(state) {
+  var owner = normalizeFilter(state.owner);
+  var language = normalizeFilter(state.language);
+  var repos = state.repos;
+  if (owner) {
+    repos = repos.filter(function (repo) {
+      return repoOwner(repo) === owner;
+    });
+  }
+  if (language) {
+    repos = repos.filter(function (repo) {
+      return repoLanguage(repo) === language;
+    });
+  }
+  var sort = normalizeSort(state.sort);
+  var order = normalizeOrder(state.order);
+  if (sort === 'best' && order === 'asc') {
+    // 最佳匹配的本地顺序就是服务端顺序，升序时反向。
+    repos = repos.slice().reverse();
+  }
+  return repos;
+}
+
+// 宿主 select 遇到空 value 会显示「请选择」，用 'all' 作为「全部」哨兵值。
+var FILTER_ALL = 'all';
+
+function filterSelectValue(current) {
+  var text = normalizeFilter(current);
+  return text || FILTER_ALL;
+}
+
+function filterStateValue(value) {
+  var text = normalizeFilter(value);
+  return text === FILTER_ALL ? '' : text;
+}
+
+function resultFilterOptions(state) {
+  var owners = distinctRepoValues(state.repos, repoOwner);
+  var languages = distinctRepoValues(state.repos, repoLanguage);
+  var ownerOptions = [{ value: FILTER_ALL, label: '全部作者' }];
+  var languageOptions = [{ value: FILTER_ALL, label: '全部语言' }];
+  var currentOwner = normalizeFilter(state.owner);
+  var currentLanguage = normalizeFilter(state.language);
+  if (currentOwner && owners.indexOf(currentOwner) === -1) owners.unshift(currentOwner);
+  if (currentLanguage && languages.indexOf(currentLanguage) === -1) languages.unshift(currentLanguage);
+  for (var i = 0; i < owners.length; i += 1) ownerOptions.push({ value: owners[i], label: owners[i] });
+  for (var j = 0; j < languages.length; j += 1) languageOptions.push({ value: languages[j], label: languages[j] });
+  return { owners: ownerOptions, languages: languageOptions };
 }
 
 function resultsTable(state) {
   var loading = !!state.loading;
   var page = Math.max(1, Number(state.page) || 1);
-  // Watching 只有本页数据：渲染时按 watchers 降序重排，不改动 state.repos 顺序。
-  var repos = state.repos;
-  if (!loading && state.sort === 'watching') {
-    repos = repos.slice().sort(function (a, b) {
-      return (Number(b.watchers) || 0) - (Number(a.watchers) || 0);
-    });
-  }
+  var repos = loading ? state.repos : searchVisibleRepos(state);
   var rows = loading
     ? [
         {
@@ -1513,6 +1548,7 @@ function resultsTable(state) {
           updated: repo.updated,
         };
       });
+  var filtered = !loading && (normalizeFilter(state.owner) || normalizeFilter(state.language));
   return h('table', {
     key: 'results',
     columns: [
@@ -1526,8 +1562,43 @@ function resultsTable(state) {
     ],
     rows: rows,
     rowActions: loading ? [] : [{ id: 'view', label: '检索仓库' }],
-    emptyText: '先输入关键词或仓库地址，结果会显示在这里。',
+    emptyText: filtered ? '当前页没有匹配的仓库，换一个作者/语言或翻页。' : '先输入关键词或仓库地址，结果会显示在这里。',
   });
+}
+
+// 结果卡内、表格上方的一行：作者 / 语言 / 排序 / 升降序。
+function resultControls(state) {
+  var options = resultFilterOptions(state);
+  var order = normalizeOrder(state.order);
+  return h(
+    'stack',
+    { key: 'resultControls', direction: 'row', gap: 'sm', align: 'center' },
+    h('select', {
+      key: 'authorFilter',
+      value: filterSelectValue(state.owner),
+      options: options.owners,
+    }),
+    h('select', {
+      key: 'languageFilter',
+      value: filterSelectValue(state.language),
+      options: options.languages,
+    }),
+    h('select', {
+      key: 'sort',
+      value: normalizeSort(state.sort),
+      options: [
+        { value: 'best', label: '最佳匹配' },
+        { value: 'stars', label: '星数' },
+        { value: 'forks', label: 'Fork 数' },
+        { value: 'updated', label: '最近更新' },
+      ],
+    }),
+    h('button', {
+      key: 'orderToggle',
+      text: order === 'asc' ? '↑' : '↓',
+      variant: 'outline',
+    }),
+  );
 }
 
 function searchPageCount(state) {
@@ -1769,28 +1840,6 @@ function buildTree(state) {
             value: state.q,
             placeholder: '输入关键词，例如 fluxdown',
           }),
-          h('select', {
-            key: 'sort',
-            value: normalizeSort(state.sort),
-            options: [
-              { value: 'best', label: '最佳匹配' },
-              { value: 'stars', label: '星数' },
-              { value: 'forks', label: 'Fork 数' },
-              { value: 'updated', label: '最近更新' },
-              { value: 'watching', label: 'Watching（本页）' },
-              { value: 'help-wanted', label: '待帮助 issue 数' },
-            ],
-          }),
-          h('input', {
-            key: 'ownerFilter',
-            value: state.owner || '',
-            placeholder: '作者',
-          }),
-          h('input', {
-            key: 'languageFilter',
-            value: state.language || '',
-            placeholder: '语言',
-          }),
           h('button', {
             key: 'go',
             text: state.loading ? '搜索中…' : '搜索',
@@ -1841,7 +1890,7 @@ function buildTree(state) {
       );
     }
   } else {
-    var results = [resultsTable(state)];
+    var results = [resultControls(state), resultsTable(state)];
     var pager = searchPager(state);
     if (pager) results.push(pager);
     body.push(h('card', { key: 'resultsCard', padding: 'md' }, results));
@@ -2064,27 +2113,31 @@ function handleEvent(state, ev) {
     if (key === 'sort' && ev.type === 'change') {
       state.sort = normalizeSort(ev.value);
       if (!state.keyword) return;
-      // Watching 只重排当前这批行，不发请求。
-      if (state.sort === 'watching') {
+      // 最佳匹配只有本页数据，改动只重排本地；其余带 order 重搜。
+      if (state.sort === 'best') {
         refreshSearchViews();
         return;
       }
       runSearch(state, true);
       return;
     }
-    if ((key === 'ownerFilter' || key === 'languageFilter') && ev.type === 'change') {
-      var filterText =
-        typeof ev.value === 'string' ? ev.value : String(ev.value === null || ev.value === undefined ? '' : ev.value);
-      if (key === 'ownerFilter') state.owner = filterText;
-      else state.language = filterText;
-      // 输入框 change 已由宿主去抖：清空后按原查询重搜，其余交给「搜索」按钮/回车。
-      if (state.keyword && !normalizeFilter(filterText)) runSearch(state, true);
+    if (key === 'orderToggle' && ev.type === 'press') {
+      state.order = normalizeOrder(state.order) === 'asc' ? 'desc' : 'asc';
+      if (!state.keyword) return;
+      if (state.sort === 'best') {
+        refreshSearchViews();
+        return;
+      }
+      runSearch(state, true);
       return;
     }
-    if ((key === 'ownerFilter' || key === 'languageFilter') && ev.type === 'submit') {
-      if (key === 'ownerFilter') state.owner = typeof ev.value === 'string' ? ev.value : state.owner;
-      else state.language = typeof ev.value === 'string' ? ev.value : state.language;
-      if (state.keyword) runSearch(state, true);
+    if ((key === 'authorFilter' || key === 'languageFilter') && ev.type === 'change') {
+      var filterValue =
+        typeof ev.value === 'string' ? ev.value : String(ev.value === null || ev.value === undefined ? '' : ev.value);
+      if (key === 'authorFilter') state.owner = filterStateValue(filterValue);
+      else state.language = filterStateValue(filterValue);
+      // 只是本页视图筛选，不发请求。
+      refreshSearchViews();
       return;
     }
     if (key === 'q' && ev.type === 'change') {
@@ -2212,6 +2265,7 @@ flux.ui.view('search', {
       keyword: '',
       tab: 'search',
       sort: readSettings().sort,
+      order: 'desc',
       owner: '',
       language: '',
       repoInput: '',
