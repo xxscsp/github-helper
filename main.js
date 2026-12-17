@@ -1590,20 +1590,6 @@ function assetsTable(assets) {
   });
 }
 
-function prefixStatusNodes() {
-  var settings = readSettings();
-  var parsed = parsePrefixes(settings.prefixesRaw);
-  var nodes = [];
-  if (!parsed.prefixes.length) return nodes;
-
-  if (settings.probeEnabled && !prefixState.probing && prefixState.checkedAt && !prefixState.best) {
-    nodes.push(
-      h('callout', { key: 'prefixWarning', text: '全部前缀不可用，已直连 GitHub。', tone: 'warning', title: '下载前缀' }),
-    );
-  }
-  return nodes;
-}
-
 function assetsLoadingTable() {
   return h('table', {
     key: 'assetsLoading',
@@ -1768,9 +1754,6 @@ function buildTree(state) {
       ),
     );
   }
-
-  var prefixNodes = prefixStatusNodes();
-  for (var p = 0; p < prefixNodes.length; p += 1) body.push(prefixNodes[p]);
 
   if (state.error) {
     body.push(h('callout', { key: 'error', text: state.error, tone: 'danger', title: '请求失败' }));

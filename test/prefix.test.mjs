@@ -156,8 +156,8 @@ test('前缀探测并发上限 3，全部失败时直连', async () => {
   const searchTree = search.render(search.init(makeCtx()));
   validateTree(searchTree);
   const searchText = collectText(searchTree).join(' ');
-  assert.doesNotMatch(searchText, /下载前缀：/);
-  assert.match(searchText, /全部前缀不可用，已直连 GitHub。/);
+  assert.doesNotMatch(searchText, /下载前缀/);
+  assert.doesNotMatch(searchText, /全部前缀不可用/);
 });
 
 test('关闭探测时按配置顺序直接用第一个，不发探测请求', async () => {
