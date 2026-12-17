@@ -1,0 +1,10 @@
+{
+  "name": "fluxdown-git-download",
+  "private": true,
+  "version": "0.1.0",
+  "scripts": {
+    "test": "node --test test/",
+    "pack": "node scripts/pack.mjs",
+    "validate": "npx --yes --package fluxdown-plugin-sdk fluxdown-plugin validate ."
+  }
+}

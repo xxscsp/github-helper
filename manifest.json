@@ -1,0 +1,109 @@
+{
+  "identity": "fluxdown@git-download",
+  "name": "GitHub 仓库检索",
+  "version": "0.1.0",
+  "description": "搜索 GitHub 仓库，一键把默认分支源码包或最新 Release 资产交给 FluxDown 下载；可选填写只读 token 提高 API 配额。",
+  "minAppVersion": "0.6.0",
+  "permissions": ["tasks"],
+  "main": { "entry": "main.js" },
+  "contributes": {
+    "views": [
+      { "id": "search", "title": "GitHub 仓库", "location": "activity" }
+    ],
+    "commands": [
+      { "id": "search", "title": "搜索 GitHub 仓库", "palette": true }
+    ]
+  },
+  "settings": [
+    {
+      "key": "token",
+      "title": "GitHub token",
+      "description": "只读 token，用来提高 GitHub API 配额（未登录时搜索每分钟 10 次）。留空则匿名请求。",
+      "type": "string",
+      "widget": "password",
+      "default": "",
+      "sync": false,
+      "localizations": {
+        "en": {
+          "title": "GitHub token",
+          "description": "Read-only token used to raise the GitHub API quota (anonymous search is limited to 10 requests per minute). Leave empty to search anonymously."
+        },
+        "zh": {
+          "title": "GitHub token",
+          "description": "只读 token，用来提高 GitHub API 配额（未登录时搜索每分钟 10 次）。留空则匿名请求。"
+        }
+      }
+    },
+    {
+      "key": "sort",
+      "title": "排序",
+      "description": "搜索结果的排序方式。",
+      "type": "string",
+      "widget": "select",
+      "options": [
+        { "value": "best", "label": "最佳匹配" },
+        { "value": "stars", "label": "星数" },
+        { "value": "updated", "label": "最近更新" }
+      ],
+      "default": "best",
+      "localizations": {
+        "en": {
+          "title": "Sort",
+          "description": "How search results are ordered.",
+          "options": {
+            "best": "Best match",
+            "stars": "Stars",
+            "updated": "Recently updated"
+          }
+        },
+        "zh": {
+          "title": "排序",
+          "description": "搜索结果的排序方式。",
+          "options": {
+            "best": "最佳匹配",
+            "stars": "星数",
+            "updated": "最近更新"
+          }
+        }
+      }
+    },
+    {
+      "key": "perPage",
+      "title": "每页数量",
+      "description": "每次搜索返回的仓库数量，范围 10–50。",
+      "type": "number",
+      "widget": "number",
+      "min": 10,
+      "max": 50,
+      "default": "20",
+      "localizations": {
+        "en": {
+          "title": "Results per page",
+          "description": "Number of repositories returned per search, 10–50."
+        },
+        "zh": {
+          "title": "每页数量",
+          "description": "每次搜索返回的仓库数量，范围 10–50。"
+        }
+      }
+    },
+    {
+      "key": "verbose",
+      "title": "详细日志",
+      "description": "在插件日志里记录每次 GitHub API 请求的结果。",
+      "type": "boolean",
+      "widget": "toggle",
+      "default": "false",
+      "localizations": {
+        "en": {
+          "title": "Verbose logging",
+          "description": "Record the outcome of every GitHub API request in the plugin log."
+        },
+        "zh": {
+          "title": "详细日志",
+          "description": "在插件日志里记录每次 GitHub API 请求的结果。"
+        }
+      }
+    }
+  ]
+}
