@@ -23,6 +23,7 @@ const SEARCH_PAYLOAD = {
   items: [
     {
       full_name: 'zerx-lab/FluxDown',
+      owner: { login: 'zerx-lab' },
       html_url: 'https://github.com/zerx-lab/FluxDown',
       default_branch: 'main',
       description: 'FluxDown',
@@ -171,12 +172,15 @@ test('关键词搜索：表格行、分页与 stars/help-wanted 排序参数', a
   assert.deepEqual(Array.from(table.p.rows, (row) => row.key), ['zerx-lab/FluxDown', 'lonnnnnng/fluxdown']);
   assert.deepEqual(Array.from(table.p.columns, (column) => column.title), [
     '仓库',
+    '作者',
     'Stars',
     'Watching',
     'Forks',
     '语言',
     '更新',
   ]);
+  assert.equal(table.p.rows[0].owner, 'zerx-lab', '有 owner.login 时用 owner.login');
+  assert.equal(table.p.rows[1].owner, 'lonnnnnng', '缺 owner 时取 full_name 第一段');
   assert.equal(table.p.rows[0].stars, '1.2k');
   assert.equal(table.p.rows[0].watching, '4.3k');
   assert.equal(table.p.rows[0].forks, '250');
@@ -220,6 +224,7 @@ test('搜索结果行数据含 Stars/Watching/Forks 并按 k 缩写', async () =
   const table = find(tree, (n) => n.k === 'table' && n.p.key === 'results');
   assert.deepEqual(Array.from(table.p.columns, (column) => column.title), [
     '仓库',
+    '作者',
     'Stars',
     'Watching',
     'Forks',
@@ -227,10 +232,10 @@ test('搜索结果行数据含 Stars/Watching/Forks 并按 k 缩写', async () =
     '更新',
   ]);
   assert.deepEqual(
-    Array.from(table.p.rows, (row) => [row.key, row.stars, row.watching, row.forks, row.updated]),
+    Array.from(table.p.rows, (row) => [row.key, row.owner, row.stars, row.watching, row.forks, row.updated]),
     [
-      ['zerx-lab/FluxDown', '1.2k', '4.3k', '250', '2026-12-01'],
-      ['lonnnnnng/fluxdown', '7', '12', '1', '2026-11-01'],
+      ['zerx-lab/FluxDown', 'zerx-lab', '1.2k', '4.3k', '250', '2026-12-01'],
+      ['lonnnnnng/fluxdown', 'lonnnnnng', '7', '12', '1', '2026-11-01'],
     ],
   );
 });
@@ -514,6 +519,10 @@ test('点页码同一帧进入加载态并禁用分页按钮', async () => {
   assert.match(state.status, /正在加载第 3 页/);
   let tree = view.render(state);
   validateTree(tree);
+  const loadingTable = find(tree, (n) => n.k === 'table' && n.p.key === 'results');
+  assert.equal(loadingTable.p.columns.length, 7);
+  assert.equal(loadingTable.p.rows[0].repo, '正在加载第 3 页…');
+  assert.equal(loadingTable.p.rows[0].owner, '—', '占位行也要补作者列单元格');
   assert.equal(find(tree, (n) => n.p.key === 'pageNext').p.disabled, true);
   assert.equal(
     plugin.calls.filter((call) => call.url.includes('/search/repositories') && /[?&]page=3(?:&|$)/.test(call.url)).length,

@@ -673,8 +673,10 @@ function normalizeRepo(raw) {
   var pushed = typeof raw.pushed_at === 'string' && raw.pushed_at ? raw.pushed_at : raw.updated_at;
   var updated = typeof pushed === 'string' && pushed ? pushed.slice(0, 10) : '—';
   var branch = typeof raw.default_branch === 'string' && raw.default_branch ? raw.default_branch : 'main';
+  var owner = raw.owner && typeof raw.owner.login === 'string' ? raw.owner.login : '';
   return {
     fullName: raw.full_name,
+    owner: owner,
     stars: Number.isFinite(stars) ? stars : 0,
     watchers: Number.isFinite(watchers) ? watchers : 0,
     forks: Number.isFinite(forks) ? forks : 0,
@@ -1439,6 +1441,7 @@ function resultsTable(state) {
         {
           key: 'loading',
           repo: '正在加载第 ' + page + ' 页…',
+          owner: '—',
           stars: '—',
           watching: '—',
           forks: '—',
@@ -1450,6 +1453,7 @@ function resultsTable(state) {
         return {
           key: repo.fullName,
           repo: repo.fullName,
+          owner: repo.owner || String(repo.fullName).split('/')[0],
           stars: formatCount(repo.stars),
           watching: formatCount(repo.watchers),
           forks: formatCount(repo.forks),
@@ -1461,6 +1465,7 @@ function resultsTable(state) {
     key: 'results',
     columns: [
       { key: 'repo', title: '仓库' },
+      { key: 'owner', title: '作者' },
       { key: 'stars', title: 'Stars' },
       { key: 'watching', title: 'Watching' },
       { key: 'forks', title: 'Forks' },
