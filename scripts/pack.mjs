@@ -131,33 +131,40 @@ function readZipEntries(buffer) {
 const manifestText = await readFile(path.join(root, 'manifest.json'), 'utf8');
 const manifest = JSON.parse(manifestText);
 const mainText = await readFile(path.join(root, 'main.js'), 'utf8');
+const resolveText = await readFile(path.join(root, 'resolve.js'), 'utf8');
 const fileName = `git-download-${manifest.version}.fxplug`;
 
 const files = [
   { name: 'manifest.json', data: manifestText },
   { name: 'main.js', data: mainText },
+  { name: 'resolve.js', data: resolveText },
 ];
 const zip = buildZip(files);
 
 await mkdir(distDir, { recursive: true });
 await writeFile(path.join(distDir, 'manifest.json'), manifestText);
 await writeFile(path.join(distDir, 'main.js'), mainText);
+await writeFile(path.join(distDir, 'resolve.js'), resolveText);
 const target = path.join(distDir, fileName);
 await writeFile(target, zip);
 
 // 自检：重新读取产出的字节，确认入口都在 zip 根部且内容一致。
 const verified = readZipEntries(await readFile(target));
 const names = verified.map((entry) => entry.name);
-if (names.join(',') !== 'manifest.json,main.js') {
+if (names.join(',') !== 'manifest.json,main.js,resolve.js') {
   throw new Error('zip 根目录内容异常: ' + names.join(', '));
 }
+const expectedByName = {
+  'manifest.json': manifestText,
+  'main.js': mainText,
+  'resolve.js': resolveText,
+};
 for (const entry of verified) {
-  const expected = entry.name === 'manifest.json' ? manifestText : mainText;
-  if (entry.data.toString('utf8') !== expected) {
+  if (entry.data.toString('utf8') !== expectedByName[entry.name]) {
     throw new Error('zip 条目内容不一致: ' + entry.name);
   }
 }
 
 console.log('packed ' + target);
 console.log('entries: ' + names.join(', ') + ' (' + zip.length + ' bytes)');
-console.log('verified: manifest.json 位于包根，内容与源文件一致');
+console.log('verified: manifest.json / main.js / resolve.js 均位于包根，内容与源文件一致');
