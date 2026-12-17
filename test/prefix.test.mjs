@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import test from 'node:test';
 import { collectText, loadPlugin, makeCtx, validateTree, waitFor } from './helpers.mjs';
 
@@ -175,6 +176,38 @@ test('关闭探测时按配置顺序直接用第一个，不发探测请求', as
   assert.equal(state.checkedAt > 0, true);
 });
 
+test('manifest 默认预置一个 IPv4 前缀，文案说明留空即直连', () => {
+  const manifest = JSON.parse(fs.readFileSync(new URL('../manifest.json', import.meta.url), 'utf8'));
+  const setting = manifest.settings.find((item) => item.key === 'prefixes');
+  assert.ok(setting, 'settings 里有 prefixes');
+  assert.equal(setting.default, 'https://v4.gh-proxy.org', '默认只预置一个 IPv4 前缀');
+  assert.match(setting.description, /默认预置一个 IPv4 前缀 https:\/\/v4\.gh-proxy\.org/);
+  assert.match(setting.description, /留空/);
+  assert.match(setting.description, /直连/);
+  assert.doesNotMatch(setting.description, /不内置任何镜像/);
+  assert.match(setting.localizations.zh.description, /默认预置一个 IPv4 前缀/);
+  assert.match(setting.localizations.zh.description, /留空（留空 = 直连 GitHub）/);
+  assert.match(setting.localizations.en.description, /https:\/\/v4\.gh-proxy\.org/);
+  assert.match(setting.localizations.en.description, /leave the field empty/i);
+  assert.doesNotMatch(setting.localizations.en.description, /no mirror is built in/i);
+});
+
+test('只填一行前缀时解析出一条并直接使用', async () => {
+  const plugin = loadPlugin(ok, { prefixes: 'https://v4.gh-proxy.org', probeEnabled: false });
+  const view = plugin.view('prefix-status');
+  const state = view.init(makeCtx());
+  view.render(state);
+  plugin.clock.advance(0);
+  await waitFor(() => plugin.writes.some((entry) => entry.key === 'prefixes:v1'), 2000, '单行前缀写入缓存');
+  const cache = plugin.probeState();
+  assert.deepEqual(cache.order, ['https://v4.gh-proxy.org']);
+  assert.equal(cache.best, 'https://v4.gh-proxy.org');
+  assert.equal(plugin.calls.length, 0, '探测关闭时不发请求');
+  const text = collectText(view.render(state)).join(' ');
+  assert.match(text, /前缀列表：1 个/);
+  assert.match(text, /https:\/\/v4\.gh-proxy\.org/);
+});
+
 test('前缀为空时直连，不探测', async () => {
   const plugin = loadPlugin(ok, { prefixes: '' });
   plugin.view('prefix-status').init(makeCtx());
@@ -223,8 +256,8 @@ test('空前缀首帧显示未配置前缀与立即探测', () => {
   const view = plugin.view('prefix-status');
   const state = view.init(makeCtx());
   const text = collectText(view.render(state)).join(' ');
-  assert.match(text, /未配置前缀，当前直连/);
-  assert.match(text, /留空 = 直连/);
+  assert.match(text, /前缀列表已清空，当前直连 GitHub/);
+  assert.match(text, /https:\/\/v4\.gh-proxy\.org/);
   assert.match(text, /立即探测/);
 });
 

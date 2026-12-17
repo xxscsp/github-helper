@@ -1933,7 +1933,7 @@ function buildPrefixStatusTree() {
     children.push(
       h('text', {
         key: 'empty',
-        text: '未配置前缀，当前直连。留空 = 直连，不内置任何镜像。',
+        text: '前缀列表已清空，当前直连 GitHub。要加速就一行一个补上前缀，例如 https://v4.gh-proxy.org。',
         tone: 'muted',
         size: 'xs',
       }),

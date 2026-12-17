@@ -52,18 +52,18 @@
     {
       "key": "prefixes",
       "title": "下载前缀（一行一个，顺序即优先级）",
-      "description": "每行一个 http(s) 前缀，按顺序拼在真实 GitHub 下载地址前，例如 https://gh-proxy.example/。末尾带不带 / 都可以。空行与 # 开头的注释行忽略；非 http(s) 或超过 512 字符的行会被忽略并在「下载前缀状态」里列出。留空 = 直连 GitHub，不内置任何镜像。",
+      "description": "每行一个 http(s) 前缀，按顺序拼在真实 GitHub 下载地址前。默认预置一个 IPv4 前缀 https://v4.gh-proxy.org；不需要就删掉或留空（留空 = 直连 GitHub），想用别的加速器自己一行一个补上。末尾带不带 / 都可以。空行与 # 开头的注释行忽略；非 http(s) 或超过 512 字符的行会被忽略并在「下载前缀状态」里列出。",
       "type": "string",
       "widget": "textarea",
-      "default": "",
+      "default": "https://v4.gh-proxy.org",
       "localizations": {
         "en": {
           "title": "Download prefixes (one per line, first wins)",
-          "description": "One http(s) prefix per line, prepended in order to the real GitHub download URL, e.g. https://gh-proxy.example/. A trailing slash is optional. Empty lines and lines starting with # are ignored; lines that are not http(s) or longer than 512 characters are ignored and listed under \"Download prefix status\". Leave empty to download directly from GitHub; no mirror is built in."
+          "description": "One http(s) prefix per line, prepended in order to the real GitHub download URL. One IPv4 prefix, https://v4.gh-proxy.org, is preset by default; remove it or leave the field empty to download directly from GitHub, and add any other accelerator one line each. A trailing slash is optional. Empty lines and lines starting with # are ignored; lines that are not http(s) or longer than 512 characters are ignored and listed under \"Download prefix status\"."
         },
         "zh": {
           "title": "下载前缀（一行一个，顺序即优先级）",
-          "description": "每行一个 http(s) 前缀，按顺序拼在真实 GitHub 下载地址前，例如 https://gh-proxy.example/。末尾带不带 / 都可以。空行与 # 开头的注释行忽略；非 http(s) 或超过 512 字符的行会被忽略并在「下载前缀状态」里列出。留空 = 直连 GitHub，不内置任何镜像。"
+          "description": "每行一个 http(s) 前缀，按顺序拼在真实 GitHub 下载地址前。默认预置一个 IPv4 前缀 https://v4.gh-proxy.org；不需要就删掉或留空（留空 = 直连 GitHub），想用别的加速器自己一行一个补上。末尾带不带 / 都可以。空行与 # 开头的注释行忽略；非 http(s) 或超过 512 字符的行会被忽略并在「下载前缀状态」里列出。"
         }
       }
     },
