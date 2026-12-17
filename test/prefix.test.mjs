@@ -82,6 +82,7 @@ test('无效前缀只在设置页列出，activity 页不提示且 verbose 记�
   const searchText = collectText(searchTree).join(' ');
   assert.doesNotMatch(searchText, /无效前缀/);
   assert.doesNotMatch(searchText, /行无效前缀已被忽略/);
+  assert.doesNotMatch(searchText, /下载前缀：/);
 
   const status = plugin.view('prefix-status');
   const statusTree = status.render(status.init(makeCtx()));
@@ -150,6 +151,13 @@ test('前缀探测并发上限 3，全部失败时直连', async () => {
   const tree = view.render(renderState);
   validateTree(tree);
   assert.match(collectText(tree).join(' '), /全部前缀不可用/);
+
+  const search = plugin.view('search');
+  const searchTree = search.render(search.init(makeCtx()));
+  validateTree(searchTree);
+  const searchText = collectText(searchTree).join(' ');
+  assert.doesNotMatch(searchText, /下载前缀：/);
+  assert.match(searchText, /全部前缀不可用，已直连 GitHub。/);
 });
 
 test('关闭探测时按配置顺序直接用第一个，不发探测请求', async () => {

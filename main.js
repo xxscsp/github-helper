@@ -1586,37 +1586,12 @@ function assetsTable(assets) {
   });
 }
 
-function prefixSummaryText() {
-  var settings = readSettings();
-  var parsed = parsePrefixes(settings.prefixesRaw);
-  if (!parsed.prefixes.length) return '';
-  if (!settings.probeEnabled) {
-    return '下载前缀：未探测，按顺序使用 ' + parsed.prefixes[0] + '（共 ' + parsed.prefixes.length + ' 个）';
-  }
-  if (prefixState.probing) return '下载前缀：正在探测 ' + parsed.prefixes.length + ' 个前缀…';
-  if (prefixState.best) {
-    return '下载前缀：' + prefixState.best + '（可用 ' + prefixState.order.length + '/' + parsed.prefixes.length + '）';
-  }
-  if (prefixState.checkedAt) return '全部前缀不可用，已直连。';
-  return '下载前缀：尚未探测';
-}
-
 function prefixStatusNodes() {
   var settings = readSettings();
   var parsed = parsePrefixes(settings.prefixesRaw);
   var nodes = [];
   if (!parsed.prefixes.length) return nodes;
 
-  var summary = prefixSummaryText();
-  if (summary) {
-    nodes.push(
-      h('text', {
-        key: 'prefix',
-        text: summary,
-        tone: !settings.probeEnabled || prefixState.best || prefixState.probing ? 'muted' : 'warning',
-      }),
-    );
-  }
   if (settings.probeEnabled && !prefixState.probing && prefixState.checkedAt && !prefixState.best) {
     nodes.push(
       h('callout', { key: 'prefixWarning', text: '全部前缀不可用，已直连 GitHub。', tone: 'warning', title: '下载前缀' }),
