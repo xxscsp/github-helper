@@ -1533,7 +1533,7 @@ function searchPager(state) {
         key: 'page-' + item,
         text: String(item),
         variant: item === current ? 'primary' : 'ghost',
-        disabled: state.loading,
+        disabled: state.loading || item === current,
       }),
     );
   }
@@ -1544,9 +1544,13 @@ function searchPager(state) {
       variant: 'ghost',
       disabled: state.loading || current >= totalPages,
     }),
-    h('text', { key: 'pageLabel', text: '第 ' + current + ' / ' + totalPages + ' 页', tone: 'muted' }),
+    h('text', { key: 'pageLabel', text: '第 ' + current + ' / ' + totalPages + ' 页', tone: 'muted', size: 'xs' }),
   );
-  return h('stack', { key: 'searchPager', direction: 'row', gap: 'sm', align: 'center' }, nodes);
+  return h(
+    'stack',
+    { key: 'searchPager', direction: 'row', gap: 'sm', align: 'center', justify: 'center', wrap: true },
+    nodes,
+  );
 }
 
 function goToSearchPage(state, page) {
@@ -1631,7 +1635,7 @@ function detailRefFields(detail) {
 }
 
 function detailShell(children) {
-  return h('stack', { key: 'detail', gap: 'md' }, [h('card', { key: 'detailCard' }, children)]);
+  return h('card', { key: 'detailCard', padding: 'md' }, children);
 }
 
 function detailNodes(state) {
@@ -1642,26 +1646,30 @@ function detailNodes(state) {
     h(
       'stack',
       { key: 'sourceRow', direction: 'row', gap: 'sm', align: 'center' },
-      h('select', {
-        key: 'refKind',
-        value: refFields.kind,
-        options: [
-          { value: 'heads', label: '分支' },
-          { value: 'tags', label: '标签' },
-        ],
-      }),
-      h('select', {
-        key: 'refVersion',
-        value: refFields.value,
-        options: refFields.options,
-        disabled: !!refFields.empty,
-      }),
+      h(
+        'stack',
+        { key: 'sourceControls', direction: 'row', gap: 'sm', align: 'center' },
+        h('select', {
+          key: 'refKind',
+          value: refFields.kind,
+          options: [
+            { value: 'heads', label: '分支' },
+            { value: 'tags', label: '标签' },
+          ],
+        }),
+        h('select', {
+          key: 'refVersion',
+          value: refFields.value,
+          options: refFields.options,
+          disabled: !!refFields.empty,
+        }),
+      ),
     ),
   );
 
   if (detail.loading) {
     children.push(
-      h('text', { key: 'detailLoading', text: '正在读取仓库 Releases…', tone: 'muted' }),
+      h('text', { key: 'detailLoading', text: '正在读取仓库 Releases…', tone: 'muted', size: 'xs' }),
       assetsLoadingTable(),
     );
     return detailShell(children);
@@ -1677,7 +1685,7 @@ function detailNodes(state) {
   }
   if (detail.releaseLoading) {
     children.push(
-      h('text', { key: 'tagReleaseLoading', text: '正在读取 Release 资产…', tone: 'muted' }),
+      h('text', { key: 'tagReleaseLoading', text: '正在读取 Release 资产…', tone: 'muted', size: 'xs' }),
       assetsLoadingTable(),
     );
   } else {
@@ -1692,6 +1700,7 @@ function detailNodes(state) {
 
 function buildTree(state) {
   var tab = state.tab === 'repo' ? 'repo' : 'search';
+  var body = [];
   var children = [
     h('heading', { text: 'GitHub 仓库检索', level: 1 }),
     h('tabs', {
@@ -1705,66 +1714,78 @@ function buildTree(state) {
   ];
 
   if (tab === 'search') {
-    children.push(
+    body.push(
       h(
-        'stack',
-        { key: 'toolbar', direction: 'row', gap: 'sm', align: 'center' },
-        h('input', {
-          key: 'q',
-          value: state.q,
-          placeholder: '输入关键词，例如 fluxdown',
-        }),
-        h('select', {
-          key: 'sort',
-          value: normalizeSort(state.sort),
-          options: [
-            { value: 'best', label: '最佳匹配' },
-            { value: 'stars', label: '星数' },
-            { value: 'updated', label: '最近更新' },
-            { value: 'forks', label: 'Fork 数' },
-            { value: 'help-wanted', label: '待帮助 issue 数' },
-          ],
-        }),
-        h('button', {
-          key: 'go',
-          text: state.loading ? '搜索中…' : '搜索',
-          variant: 'primary',
-          disabled: state.loading,
-        }),
+        'card',
+        { key: 'toolbarCard', padding: 'md' },
+        h(
+          'stack',
+          { key: 'toolbar', direction: 'row', gap: 'sm', align: 'center' },
+          h('input', {
+            key: 'q',
+            value: state.q,
+            placeholder: '输入关键词，例如 fluxdown',
+          }),
+          h(
+            'stack',
+            { key: 'toolbarActions', direction: 'row', gap: 'sm', align: 'center' },
+            h('select', {
+              key: 'sort',
+              value: normalizeSort(state.sort),
+              options: [
+                { value: 'best', label: '最佳匹配' },
+                { value: 'stars', label: '星数' },
+                { value: 'updated', label: '最近更新' },
+                { value: 'forks', label: 'Fork 数' },
+                { value: 'help-wanted', label: '待帮助 issue 数' },
+              ],
+            }),
+            h('button', {
+              key: 'go',
+              text: state.loading ? '搜索中…' : '搜索',
+              variant: 'primary',
+              disabled: state.loading,
+            }),
+          ),
+        ),
       ),
     );
   } else {
-    children.push(
+    body.push(
       h(
-        'stack',
-        { key: 'repoBar', direction: 'row', gap: 'sm', align: 'center' },
-        h('input', {
-          key: 'repoInput',
-          value: state.repoInput || '',
-          placeholder: 'https://github.com/owner/repo 或 owner/repo',
-        }),
-        h('button', { key: 'openRepo', text: '读取仓库', variant: 'primary' }),
+        'card',
+        { key: 'repoCard', padding: 'md' },
+        h(
+          'stack',
+          { key: 'repoBar', direction: 'row', gap: 'sm', align: 'center' },
+          h('input', {
+            key: 'repoInput',
+            value: state.repoInput || '',
+            placeholder: 'https://github.com/owner/repo 或 owner/repo',
+          }),
+          h('button', { key: 'openRepo', text: '读取仓库', variant: 'primary' }),
+        ),
       ),
     );
   }
 
   var prefixNodes = prefixStatusNodes();
-  for (var p = 0; p < prefixNodes.length; p += 1) children.push(prefixNodes[p]);
+  for (var p = 0; p < prefixNodes.length; p += 1) body.push(prefixNodes[p]);
 
   if (state.error) {
-    children.push(h('callout', { key: 'error', text: state.error, tone: 'danger', title: '请求失败' }));
+    body.push(h('callout', { key: 'error', text: state.error, tone: 'danger', title: '请求失败' }));
   }
   if (tab === 'repo' && state.repoError) {
-    children.push(
+    body.push(
       h('callout', { key: 'repoError', text: state.repoError, tone: 'danger', title: '无法识别仓库地址' }),
     );
   }
 
   if (tab === 'repo') {
     if (state.mode === 'detail') {
-      children.push(detailNodes(state));
+      body.push(detailNodes(state));
     } else {
-      children.push(
+      body.push(
         h('empty', {
           key: 'repoEmpty',
           title: '输入仓库地址',
@@ -1773,11 +1794,14 @@ function buildTree(state) {
       );
     }
   } else {
-    children.push(resultsTable(state));
+    var results = [resultsTable(state)];
     var pager = searchPager(state);
-    if (pager) children.push(pager);
+    if (pager) results.push(pager);
+    body.push(h('card', { key: 'resultsCard', padding: 'md' }, results));
   }
-  return h('stack', { gap: 'md', padding: 'md', grow: true }, children);
+
+  children.push(h('stack', { key: 'body', gap: 'md' }, body));
+  return h('stack', { gap: 'lg', padding: 'md', grow: true }, children);
 }
 
 function buildPrefixStatusTree() {
@@ -1795,27 +1819,44 @@ function buildPrefixStatusTree() {
         parsed.prefixes.length +
         ' 个',
       tone: 'muted',
+      size: 'xs',
     }),
-    h('button', {
-      key: 'probeNow',
-      text: '立即探测',
-      variant: 'ghost',
-      disabled: prefixState.probing,
-    }),
+    h(
+      'stack',
+      { key: 'probeRow', direction: 'row', gap: 'sm', align: 'center' },
+      h('button', {
+        key: 'probeNow',
+        text: '立即探测',
+        variant: 'primary',
+        disabled: prefixState.probing,
+      }),
+    ),
   ];
 
   if (!parsed.prefixes.length) {
     children.push(
-      h('text', { key: 'empty', text: '未配置前缀，当前直连。留空 = 直连，不内置任何镜像。', tone: 'muted' }),
+      h('text', {
+        key: 'empty',
+        text: '未配置前缀，当前直连。留空 = 直连，不内置任何镜像。',
+        tone: 'muted',
+        size: 'xs',
+      }),
     );
   } else if (!settings.probeEnabled) {
     children.push(
-      h('text', { key: 'disabled', text: '前缀探测已关闭，按列表顺序直接使用。', tone: 'muted' }),
+      h('text', { key: 'disabled', text: '前缀探测已关闭，按列表顺序直接使用。', tone: 'muted', size: 'xs' }),
     );
   } else if (prefixState.probing) {
-    children.push(h('text', { key: 'probing', text: '正在探测 ' + parsed.prefixes.length + ' 个前缀…', tone: 'muted' }));
+    children.push(
+      h('text', {
+        key: 'probing',
+        text: '正在探测 ' + parsed.prefixes.length + ' 个前缀…',
+        tone: 'muted',
+        size: 'xs',
+      }),
+    );
   } else if (!prefixState.checkedAt) {
-    children.push(h('text', { key: 'pending', text: '尚未探测，正在准备…', tone: 'muted' }));
+    children.push(h('text', { key: 'pending', text: '尚未探测，正在准备…', tone: 'muted', size: 'xs' }));
   }
 
   if (prefixState.best) {
@@ -1849,12 +1890,19 @@ function buildPrefixStatusTree() {
       );
     }
     if (detailLines.length) {
-      children.push(h('text', { key: 'probeDetails', text: '探测明细：' + detailLines.join('；'), tone: 'muted' }));
+      children.push(
+        h('text', { key: 'probeDetails', text: '探测明细：' + detailLines.join('；'), tone: 'muted', size: 'xs' }),
+      );
     }
   }
   if (prefixState.checkedAt) {
     children.push(
-      h('text', { key: 'checkedAt', text: '最近探测：' + formatLocalTime(prefixState.checkedAt / 1000), tone: 'muted' }),
+      h('text', {
+        key: 'checkedAt',
+        text: '最近探测：' + formatLocalTime(prefixState.checkedAt / 1000),
+        tone: 'muted',
+        size: 'xs',
+      }),
     );
   }
   if (prefixState.error) {
@@ -1874,14 +1922,14 @@ function buildPrefixStatusTree() {
       }),
     );
   }
-  return h('stack', { gap: 'md', padding: 'md', grow: true }, children);
+  return h('stack', { gap: 'lg', padding: 'md', grow: true }, children);
 }
 
 function fallbackTree(err) {
   return h(
     'stack',
-    { gap: 'sm', padding: 'md' },
-    h('heading', { text: 'GitHub 仓库检索' }),
+    { gap: 'lg', padding: 'md' },
+    h('heading', { text: 'GitHub 仓库检索', level: 1 }),
     h('callout', { text: '界面渲染失败：' + errorText(err), tone: 'danger', title: '内部错误' }),
   );
 }
@@ -1949,61 +1997,69 @@ function submitQuery(state, text) {
   return runSearch(state, true);
 }
 
+function eventKey(ev) {
+  var node = ev && typeof ev.node === 'string' ? ev.node : '';
+  return node.slice(node.lastIndexOf('/') + 1);
+}
+
 function handleEvent(state, ev) {
   try {
     if (!ev || typeof ev.node !== 'string') return;
+    // 匹配节点 id 的最后一段：节点 id 含祖先路径（root/body/toolbarCard/toolbar/q），
+    // 布局加了容器后不该影响事件分发。
+    var key = eventKey(ev);
 
-    if (ev.node === 'root/tabs' && ev.type === 'change') {
+    if (key === 'tabs' && ev.type === 'change') {
       state.tab = ev.value === 'repo' ? 'repo' : 'search';
       state.error = null;
       return;
     }
-    if (ev.node === 'root/toolbar/sort' && ev.type === 'change') {
+    if (key === 'sort' && ev.type === 'change') {
       state.sort = normalizeSort(ev.value);
       if (state.keyword) runSearch(state, true);
       return;
     }
-    if (ev.node === 'root/toolbar/q' && ev.type === 'change') {
+    if (key === 'q' && ev.type === 'change') {
       state.q =
         typeof ev.value === 'string' ? ev.value : String(ev.value === null || ev.value === undefined ? '' : ev.value);
       applyInputChange(state, state.q);
       return;
     }
-    if (ev.node === 'root/toolbar/q' && ev.type === 'submit') {
+    if (key === 'q' && ev.type === 'submit') {
       state.q = typeof ev.value === 'string' ? ev.value : state.q;
       return submitQuery(state, state.q);
     }
-    if (ev.node === 'root/toolbar/go' && ev.type === 'press') {
+    if (key === 'go' && ev.type === 'press') {
       return submitQuery(state, state.q);
     }
-    if (ev.node === 'root/searchPager/pagePrev' && ev.type === 'press') {
+    if (key === 'pagePrev' && ev.type === 'press') {
       goToSearchPage(state, state.page - 1);
       return;
     }
-    if (ev.node === 'root/searchPager/pageNext' && ev.type === 'press') {
+    if (key === 'pageNext' && ev.type === 'press') {
       return goToSearchPage(state, state.page + 1);
     }
-    if (ev.node.indexOf('root/searchPager/page-') === 0 && ev.type === 'press') {
-      goToSearchPage(state, Number(ev.node.slice('root/searchPager/page-'.length)));
+    if (key.indexOf('page-') === 0 && ev.type === 'press') {
+      goToSearchPage(state, Number(key.slice('page-'.length)));
       return;
     }
-    if (ev.node === 'root/repoBar/repoInput' && ev.type === 'change') {
+    if (key === 'repoInput' && ev.type === 'change') {
       state.repoInput =
         typeof ev.value === 'string' ? ev.value : String(ev.value === null || ev.value === undefined ? '' : ev.value);
       applyInputChange(state, state.repoInput);
       return;
     }
-    if (ev.node === 'root/repoBar/repoInput' && ev.type === 'submit') {
+    if (key === 'repoInput' && ev.type === 'submit') {
       state.repoInput = typeof ev.value === 'string' ? ev.value : state.repoInput;
       submitQuery(state, state.repoInput);
       return;
     }
-    if (ev.node === 'root/repoBar/openRepo' && ev.type === 'press') {
+    if (key === 'openRepo' && ev.type === 'press') {
       submitQuery(state, state.repoInput);
       return;
     }
 
-    if (ev.node === 'root/results' && ev.type === 'rowAction') {
+    if (key === 'results' && ev.type === 'rowAction') {
       var repo = findRepo(state, ev.key);
       if (!repo || ev.action !== 'view') return;
       state.repoInput = 'https://github.com/' + repo.fullName;
@@ -2015,7 +2071,7 @@ function handleEvent(state, ev) {
     if (state.mode !== 'detail' || !state.detail) return;
     var detail = state.detail;
 
-    if (ev.node === 'root/detail/detailCard/sourceRow/refKind' && ev.type === 'change') {
+    if (key === 'refKind' && ev.type === 'change') {
       detail.refKind = ev.value === 'tags' ? 'tags' : 'heads';
       if (detail.refKind === 'tags') {
         detail.refVersion = detail.tags && detail.tags.length ? detail.tags[0] : '';
@@ -2042,7 +2098,7 @@ function handleEvent(state, ev) {
       }
       return;
     }
-    if (ev.node === 'root/detail/detailCard/sourceRow/refVersion' && ev.type === 'change') {
+    if (key === 'refVersion' && ev.type === 'change') {
       detail.refVersion = typeof ev.value === 'string' ? ev.value : '';
       var tag = resolveSelectedRelease(detail);
       refreshSearchViews();
@@ -2058,7 +2114,7 @@ function handleEvent(state, ev) {
       }
       return;
     }
-    if (ev.node === 'root/detail/detailCard/assets' && ev.type === 'rowAction') {
+    if (key === 'assets' && ev.type === 'rowAction') {
       if (ev.action !== 'download') return;
       if (ev.key === 'source-zip') {
         var kind = detail.refKind === 'tags' ? 'tags' : 'heads';
@@ -2141,7 +2197,7 @@ flux.ui.view('prefix-status', {
   },
 
   event: function (state, ev) {
-    if (ev && ev.node === 'root/probeNow' && ev.type === 'press' && !prefixState.probing) {
+    if (ev && eventKey(ev) === 'probeNow' && ev.type === 'press' && !prefixState.probing) {
       prefixState.probing = true;
       prefixState.error = null;
       notifyViews();
