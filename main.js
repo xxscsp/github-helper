@@ -14,14 +14,12 @@ var DEFAULT_PER_PAGE = 20;
 var DEFAULT_PROBE_URL = 'https://raw.githubusercontent.com/github/gitignore/main/Node.gitignore';
 var PROBE_TIMEOUT_MS = 3000;
 var PROBE_CONCURRENCY = 3;
-var RELEASE_PAGE_SIZE = 10;
 // Releases 响应包含全部资产元数据，单页 50 条在慢网络下会超过 flux.fetch 的 10 秒上限。
 var RELEASES_API_PER_PAGE = 10;
-var RELEASES_API_MAX_PAGES = 100;
 var PREFIX_STORE_KEY = 'prefixes:v1';
 var RELEASE_CACHE_MS = 5 * 60 * 1000;
 var RELEASE_CACHE_MAX = 5;
-var RELEASE_PAGE_CACHE_MAX = 20;
+var TAG_RELEASE_CACHE_MAX = 50;
 var SEARCH_CACHE_MS = 2 * 60 * 1000;
 
 var h = flux.ui.h;
@@ -46,8 +44,7 @@ var probePromise = null;
 var prefixLoaded = false;
 var prefixLoadPromise = null;
 var releaseCache = [];
-var releasePageCache = [];
-var releasePrefetching = {};
+var tagReleaseCache = [];
 var searchCache = {};
 var searchPrefetching = {};
 
@@ -710,43 +707,42 @@ function searchCacheSet(key, repos, total) {
   searchCache[key] = { at: now, repos: repos, total: total };
 }
 
-function releasePageCacheKey(fullName, page, perPage) {
-  return [fullName, String(page), String(perPage)].join('\n');
+function tagReleaseCacheKey(fullName, tag) {
+  return fullName + '\n' + tag;
 }
 
-function releasePageCacheGet(fullName, page, perPage) {
-  var key = releasePageCacheKey(fullName, page, perPage);
-  for (var i = 0; i < releasePageCache.length; i += 1) {
-    var entry = releasePageCache[i];
+function tagReleaseCacheLookup(fullName, tag) {
+  var key = tagReleaseCacheKey(fullName, tag);
+  for (var i = 0; i < tagReleaseCache.length; i += 1) {
+    var entry = tagReleaseCache[i];
     if (entry.key !== key) continue;
     if (Date.now() - entry.at >= RELEASE_CACHE_MS) {
-      releasePageCache.splice(i, 1);
+      tagReleaseCache.splice(i, 1);
       return null;
     }
     if (i > 0) {
-      releasePageCache.splice(i, 1);
-      releasePageCache.unshift(entry);
+      tagReleaseCache.splice(i, 1);
+      tagReleaseCache.unshift(entry);
     }
     return entry;
   }
   return null;
 }
 
-function releasePageCacheSet(fullName, page, perPage, releases, count) {
-  var key = releasePageCacheKey(fullName, page, perPage);
-  for (var i = releasePageCache.length - 1; i >= 0; i -= 1) {
-    if (releasePageCache[i].key === key) releasePageCache.splice(i, 1);
+function tagReleaseCacheSet(fullName, tag, release) {
+  var key = tagReleaseCacheKey(fullName, tag);
+  for (var i = tagReleaseCache.length - 1; i >= 0; i -= 1) {
+    if (tagReleaseCache[i].key === key) tagReleaseCache.splice(i, 1);
   }
-  releasePageCache.unshift({
+  tagReleaseCache.unshift({
     key: key,
     fullName: fullName,
-    page: page,
-    perPage: perPage,
+    tag: tag,
     at: Date.now(),
-    releases: releases.slice(),
-    count: count,
+    found: !!release,
+    release: release || null,
   });
-  if (releasePageCache.length > RELEASE_PAGE_CACHE_MAX) releasePageCache.length = RELEASE_PAGE_CACHE_MAX;
+  if (tagReleaseCache.length > TAG_RELEASE_CACHE_MAX) tagReleaseCache.length = TAG_RELEASE_CACHE_MAX;
 }
 
 function releaseCacheGet(fullName) {
@@ -766,7 +762,7 @@ function releaseCacheGet(fullName) {
   return null;
 }
 
-function releaseCacheSet(fullName, releases, perPage, apiPage, hasMore, defaultBranch, refs) {
+function releaseCacheSet(fullName, releases, defaultBranch, refs) {
   var prior = null;
   for (var i = releaseCache.length - 1; i >= 0; i -= 1) {
     if (releaseCache[i].fullName === fullName) {
@@ -778,9 +774,6 @@ function releaseCacheSet(fullName, releases, perPage, apiPage, hasMore, defaultB
     fullName: fullName,
     at: Date.now(),
     releases: releases.slice(),
-    perPage: perPage,
-    apiPage: apiPage,
-    hasMore: !!hasMore,
     defaultBranch: defaultBranch || '',
     branches: refs && Array.isArray(refs.branches) ? refs.branches.slice() : prior ? prior.branches || [] : [],
     tags: refs && Array.isArray(refs.tags) ? refs.tags.slice() : prior ? prior.tags || [] : [],
@@ -909,6 +902,19 @@ async function fetchReleaseListPage(settings, base, fullName, page, perPage) {
     if (release) releases.push(release);
   }
   return { ok: true, perPage: size, count: data.length, releases: releases };
+}
+
+async function fetchReleaseByTag(settings, base, fullName, tag) {
+  var url = base + '/releases/tags/' + encodeURIComponent(tag);
+  var result = await apiGet(settings, url, '读取 ' + fullName + ' 标签 ' + tag + ' 的 Release');
+  if (result.status === 404) {
+    tagReleaseCacheSet(fullName, tag, null);
+    return { ok: true, release: null };
+  }
+  if (!result.ok) return { ok: false, status: result.status, message: result.message };
+  var release = normalizeRelease(result.data, fullName);
+  tagReleaseCacheSet(fullName, tag, release);
+  return { ok: true, release: release };
 }
 
 async function addDownload(url, label) {
@@ -1149,42 +1155,97 @@ async function fetchRepoRefs(settings, base, fullName) {
   return { branches: branches, tags: tags };
 }
 
-function prefetchReleasePage(settings, base, fullName, page, perPage) {
-  var key = releasePageCacheKey(fullName, page, perPage);
-  if (releasePageCacheGet(fullName, page, perPage)) return Promise.resolve();
-  if (releasePrefetching[key]) return releasePrefetching[key];
-  var promise = fetchReleaseListPage(settings, base, fullName, page, perPage)
-    .then(
-      function (listed) {
-        if (listed.ok) {
-          releasePageCacheSet(fullName, page, perPage, listed.releases, listed.count);
-          logDebug(settings, '[cache] release prefetch ' + fullName + ' page=' + page + ' rows=' + listed.releases.length);
-        } else {
-          logDebug(settings, '[cache] release prefetch failed ' + fullName + ' page=' + page + ' status=' + listed.status);
-        }
-      },
-      function (err) {
-        logDebug(settings, '[cache] release prefetch failed ' + fullName + ' page=' + page + ' error=' + errorText(err));
-      },
-    )
-    .then(function () {
-      delete releasePrefetching[key];
-    });
-  releasePrefetching[key] = promise;
-  return promise;
+function selectDefaultRef(detail) {
+  if (detail.tags && detail.tags.length) {
+    detail.refKind = 'tags';
+    detail.refVersion = detail.tags[0];
+  } else {
+    detail.refKind = 'heads';
+    detail.refVersion = detail.repo.defaultBranch || 'main';
+  }
 }
 
-function mergeReleasePage(detail, page, releases, count, perPage) {
-  var known = {};
-  for (var i = 0; i < detail.releases.length; i += 1) known[detail.releases[i].key] = true;
-  for (var j = 0; j < releases.length; j += 1) {
-    if (!known[releases[j].key]) {
-      known[releases[j].key] = true;
-      detail.releases.push(releases[j]);
-    }
+function releaseListFindByTag(detail, tag) {
+  var releases = detail.releases || [];
+  for (var i = 0; i < releases.length; i += 1) {
+    if (releases[i].tag === tag) return releases[i];
   }
-  detail.apiPage = page;
-  detail.hasMore = count >= perPage;
+  return null;
+}
+
+// 同步解析当前选中项；返回需要请求 /releases/tags/{tag} 的 tag，或 null。
+function resolveSelectedRelease(detail) {
+  detail.releaseNote = '';
+  if (detail.refKind !== 'tags' || !detail.refVersion) {
+    detail.selectedRelease = null;
+    detail.releaseLoading = false;
+    return null;
+  }
+  var tag = detail.refVersion;
+  var found = releaseListFindByTag(detail, tag);
+  if (found) {
+    tagReleaseCacheSet(detail.repo.fullName, tag, found);
+    detail.selectedRelease = found;
+    detail.releaseLoading = false;
+    return null;
+  }
+  var cached = tagReleaseCacheLookup(detail.repo.fullName, tag);
+  if (cached) {
+    detail.selectedRelease = cached.release;
+    detail.releaseLoading = false;
+    return null;
+  }
+  detail.selectedRelease = null;
+  detail.releaseLoading = true;
+  return tag;
+}
+
+async function performTagRelease(state, detail, request) {
+  var result;
+  try {
+    result = await fetchReleaseByTag(request.settings, request.base, request.fullName, request.tag);
+  } catch (err) {
+    result = { ok: false, status: 0, message: errorText(err) };
+  }
+  if (state.detail !== detail) return;
+  if (detail.refKind !== 'tags' || detail.refVersion !== request.tag) return;
+  detail.releaseLoading = false;
+  if (result.ok) {
+    detail.selectedRelease = result.release;
+    detail.releaseNote = '';
+    logDebug(
+      request.settings,
+      '[repo] tag release ' + request.fullName + ' tag=' + request.tag + ' ' +
+        (result.release ? 'assets=' + result.release.assets.length : 'none'),
+    );
+  } else {
+    detail.selectedRelease = null;
+    detail.releaseNote =
+      '读取标签 ' + request.tag + ' 的 Release 失败：' +
+      result.message +
+      elapsedSuffix(Date.now() - request.startedAt, result.status === 0 ? 'timeout' : 'error');
+  }
+  refreshSearchViews();
+}
+
+function scheduleTagReleaseFetch(state, detail, tag, settings, base, startedAt) {
+  deferWork(function () {
+    return performTagRelease(state, detail, {
+      fullName: detail.repo.fullName,
+      base: base,
+      tag: tag,
+      settings: settings,
+      startedAt: startedAt,
+    });
+  }, refreshSearchViews);
+}
+
+function startTagReleaseFetch(state, detail, tag, settings, base, startedAt) {
+  detail.releaseLoading = true;
+  detail.selectedRelease = null;
+  detail.releaseNote = '';
+  refreshSearchViews();
+  scheduleTagReleaseFetch(state, detail, tag, settings, base, startedAt);
 }
 
 function openRepo(state, fullName, branchHint, repoInfo) {
@@ -1192,7 +1253,7 @@ function openRepo(state, fullName, branchHint, repoInfo) {
   var settings = readSettings();
   var base = API_ROOT + '/repos/' + encodeRepoSegments(fullName);
   var supplied = repoInfo && repoInfo.fullName === fullName ? repoInfo : null;
-  var defaultBranch = supplied && supplied.branch ? supplied.branch : branchHint || '';
+  var defaultBranch = supplied && supplied.branch ? supplied.branch : '';
   var cached = releaseCacheGet(fullName);
   if (cached && !defaultBranch && cached.defaultBranch) defaultBranch = cached.defaultBranch;
 
@@ -1213,39 +1274,33 @@ function openRepo(state, fullName, branchHint, repoInfo) {
     loading: true,
     error: null,
     note: '',
+    releaseNote: '',
     releases: [],
-    releasePage: 0,
-    apiPage: 0,
-    perPage: RELEASES_API_PER_PAGE,
-    hasMore: false,
-    loadingMore: false,
+    selectedRelease: null,
+    releaseLoading: false,
     branches: [],
     tags: [],
     refKind: 'heads',
-    refVersion: branchHint || defaultBranch || 'main',
+    refVersion: defaultBranch || 'main',
   };
   state.detail = detail;
 
   if (cached && (supplied || cached.defaultBranch)) {
     detail.releases = cached.releases.slice();
-    detail.apiPage = cached.apiPage;
-    detail.perPage = cached.perPage;
-    detail.hasMore = cached.hasMore;
     detail.branches = Array.isArray(cached.branches) ? cached.branches.slice() : [];
     detail.tags = Array.isArray(cached.tags) ? cached.tags.slice() : [];
-    detail.refKind = 'heads';
-    detail.refVersion = detail.repo.defaultBranch;
     detail.loading = false;
-    detail.releasePage = 0;
+    selectDefaultRef(detail);
+    var pendingTag = resolveSelectedRelease(detail);
     if (detail.releases.length) {
       state.status = '仓库 ' + fullName + '：' + detail.releases.length + ' 个 Release';
     } else {
-      detail.note = '该仓库没有发布 Release。可用下方默认分支 ' + detail.repo.defaultBranch + ' 下载源码 zip。';
       state.status = '仓库 ' + fullName + '：没有 Release';
     }
     refreshViewContext(state.ctx);
     logDebug(settings, '[cache] releases hit ' + fullName + ' count=' + detail.releases.length);
     logDebug(settings, '[repo] total ' + (Date.now() - startedAt) + 'ms ' + fullName + ' cache=hit');
+    if (pendingTag) startTagReleaseFetch(state, detail, pendingTag, settings, base, startedAt);
     return;
   }
 
@@ -1268,11 +1323,9 @@ function openRepo(state, fullName, branchHint, repoInfo) {
 async function performOpenRepo(state, detail, request) {
   var fullName = request.fullName;
   var settings = request.settings;
-  var branchHint = request.branchHint;
   var defaultBranch = detail.repo.defaultBranch;
   var failureStatus = '';
   var refsPromise = null;
-  var prefetch = null;
   try {
     // 搜索结果已经带仓库元数据时只请求 Releases；手输地址才补一次仓库信息。
     var infoRequest = request.supplied ? null : apiGet(settings, request.base, '读取仓库 ' + fullName);
@@ -1296,8 +1349,6 @@ async function performOpenRepo(state, detail, request) {
       detail.repo.stars = Number(repoData.stargazers_count) || 0;
       detail.repo.language = typeof repoData.language === 'string' ? repoData.language : '';
       detail.repo.description = typeof repoData.description === 'string' ? repoData.description : '';
-      detail.refKind = 'heads';
-      detail.refVersion = defaultBranch;
     }
 
     refsPromise = fetchRepoRefs(settings, request.base, fullName);
@@ -1305,73 +1356,54 @@ async function performOpenRepo(state, detail, request) {
     if (!listed.ok) {
       if (listed.status === 404) {
         detail.releases = [];
-        detail.hasMore = false;
-        releaseCacheSet(fullName, [], RELEASES_API_PER_PAGE, 1, false, detail.repo.defaultBranch);
       } else {
-        // Releases 失败不遮住仓库详情：保留重试入口。
+        // Releases 列表失败不遮住源码行；选中标签仍可单独尝试 /releases/tags/{tag}。
         var failedText =
           '读取 Releases 失败：' + listed.message + elapsedSuffix(
             Date.now() - request.startedAt,
             listed.status === 0 ? 'timeout' : 'error',
           );
-        detail.note = failedText + '，可点下方按钮重试。';
-        detail.apiPage = 0;
-        detail.hasMore = true;
+        detail.note = failedText;
         failureStatus = '仓库 ' + fullName + '：' + failedText;
         state.status = failureStatus;
       }
     } else {
       detail.releases = listed.releases;
-      detail.apiPage = 1;
-      detail.perPage = listed.perPage;
-      detail.hasMore = listed.count >= listed.perPage;
-      releaseCacheSet(fullName, listed.releases, listed.perPage, 1, detail.hasMore, detail.repo.defaultBranch);
-      releasePageCacheSet(fullName, 1, listed.perPage, listed.releases, listed.count);
       logDebug(settings, '[cache] releases store ' + fullName + ' count=' + listed.releases.length);
     }
-    detail.releasePage = 0;
+    var refs = await refsPromise;
+    if (state.detail !== detail) return;
+    detail.branches = refs.branches;
+    detail.tags = refs.tags;
     detail.loading = false;
+    selectDefaultRef(detail);
+    var pendingTag = resolveSelectedRelease(detail);
     var releases = detail.releases;
     var elapsed = elapsedSuffix(Date.now() - request.startedAt, 'ok');
     if (releases.length) {
       state.status = '仓库 ' + fullName + '：' + releases.length + ' 个 Release' + elapsed;
     } else if (!detail.note) {
-      detail.note = '该仓库没有发布 Release，可用上方源码 zip 下载默认分支。';
       state.status = '仓库 ' + fullName + '：没有 Release' + elapsed;
     } else {
       state.status = failureStatus || '仓库 ' + fullName + '：Releases 读取失败';
     }
     logDebug(settings, '[repo] ' + fullName + ' 读取 ' + releases.length + ' 个 Release，默认分支 ' + detail.repo.defaultBranch);
-    // 先显示 Releases；分支/标签失败只保留默认分支，不阻塞主内容。
-    refreshSearchViews();
-    if (detail.hasMore && detail.apiPage === 1) {
-      prefetch = prefetchReleasePage(settings, request.base, fullName, 2, detail.perPage);
+    if (!failureStatus) {
+      releaseCacheSet(fullName, detail.releases, detail.repo.defaultBranch, refs);
     }
-
-    var refs = await refsPromise;
-    if (state.detail === detail) {
-      detail.branches = refs.branches;
-      detail.tags = refs.tags;
-      var refVersions = detail.refKind === 'tags' ? detail.tags : detail.branches;
-      if (!detail.refVersion || refVersions.indexOf(detail.refVersion) === -1) {
-        detail.refVersion = refVersions.length ? refVersions[0] : '';
-      }
-      if (!failureStatus) {
-        releaseCacheSet(
-          fullName,
-          detail.releases,
-          detail.perPage,
-          detail.apiPage,
-          detail.hasMore,
-          detail.repo.defaultBranch,
-          refs,
-        );
-      }
-      logDebug(
-        settings,
-        '[cache] refs store ' + fullName + ' branches=' + refs.branches.length + ' tags=' + refs.tags.length,
-      );
-      refreshSearchViews();
+    logDebug(
+      settings,
+      '[cache] refs store ' + fullName + ' branches=' + refs.branches.length + ' tags=' + refs.tags.length,
+    );
+    refreshSearchViews();
+    if (pendingTag) {
+      await performTagRelease(state, detail, {
+        fullName: fullName,
+        base: request.base,
+        tag: pendingTag,
+        settings: settings,
+        startedAt: request.startedAt,
+      });
     }
   } catch (err) {
     detail.error = '读取仓库失败：' + errorText(err) + elapsedSuffix(Date.now() - request.startedAt, 'error');
@@ -1381,84 +1413,8 @@ async function performOpenRepo(state, detail, request) {
     logDebug(settings, '[repo] total ' + (Date.now() - request.startedAt) + 'ms ' + fullName + ' cache=miss');
     refreshSearchViews();
   }
-  return prefetch;
 }
 
-function loadMoreReleases(state) {
-  var detail = state.detail;
-  if (!detail || detail.loadingMore || !detail.hasMore) return;
-  var startedAt = Date.now();
-  var settings = readSettings();
-  var fullName = detail.repo.fullName;
-  var base = API_ROOT + '/repos/' + encodeRepoSegments(fullName);
-  var nextPage = (Number(detail.apiPage) || 1) + 1;
-  if (nextPage > RELEASES_API_MAX_PAGES) {
-    detail.hasMore = false;
-    return;
-  }
-  var perPage = Number(detail.perPage) || RELEASES_API_PER_PAGE;
-  var cached = releasePageCacheGet(fullName, nextPage, perPage);
-  if (cached) {
-    mergeReleasePage(detail, nextPage, cached.releases, cached.count, perPage);
-    state.status =
-      '仓库 ' + fullName + '：' + detail.releases.length + ' 个 Release（缓存，耗时 ' + (Date.now() - startedAt) + ' ms）';
-    releaseCacheSet(fullName, detail.releases, detail.perPage, detail.apiPage, detail.hasMore, detail.repo.defaultBranch);
-    logDebug(settings, '[cache] release page hit ' + fullName + ' page=' + nextPage);
-    refreshSearchViews();
-    return;
-  }
-  detail.loadingMore = true;
-  state.status = '正在加载更多 Releases…';
-  refreshSearchViews();
-  deferWork(function () {
-    return performLoadMoreReleases(state, detail, {
-      settings: settings,
-      fullName: fullName,
-      base: base,
-      nextPage: nextPage,
-      startedAt: startedAt,
-    });
-  }, refreshSearchViews);
-}
-
-async function performLoadMoreReleases(state, detail, request) {
-  var fullName = request.fullName;
-  var settings = request.settings;
-  try {
-    var listed = await fetchReleaseListPage(
-      settings,
-      request.base,
-      fullName,
-      request.nextPage,
-      Number(detail.perPage) || RELEASES_API_PER_PAGE,
-    );
-    if (!listed.ok) {
-      var failedText =
-        '加载更多 Release 失败：' + listed.message + elapsedSuffix(
-          Date.now() - request.startedAt,
-          listed.status === 0 ? 'timeout' : 'error',
-        );
-      detail.note = failedText;
-      state.status = failedText;
-      return;
-    }
-    mergeReleasePage(detail, request.nextPage, listed.releases, listed.count, listed.perPage);
-    releasePageCacheSet(fullName, request.nextPage, listed.perPage, listed.releases, listed.count);
-    state.status =
-      '仓库 ' + fullName + '：' + detail.releases.length + ' 个 Release' + elapsedSuffix(
-        Date.now() - request.startedAt,
-        'ok',
-      );
-    releaseCacheSet(fullName, detail.releases, detail.perPage, detail.apiPage, detail.hasMore, detail.repo.defaultBranch);
-  } catch (err) {
-    var catchText = '加载更多 Release 失败：' + errorText(err) + elapsedSuffix(Date.now() - request.startedAt, 'error');
-    detail.note = catchText;
-    state.status = catchText;
-  } finally {
-    detail.loadingMore = false;
-    refreshSearchViews();
-  }
-}
 
 function sortLabel(value) {
   if (value === 'stars') return '星数';
@@ -1595,7 +1551,7 @@ function goToSearchPage(state, page) {
   return runSearch(state, false, target);
 }
 
-function assetsTable(assets, sourceUrl) {
+function assetsTable(assets) {
   var rows = assets.map(function (asset) {
     return {
       key: asset.key,
@@ -1604,14 +1560,12 @@ function assetsTable(assets, sourceUrl) {
       downloads: String(asset.downloads),
     };
   });
-  if (sourceUrl) {
-    rows.push({
-      key: 'source-zip',
-      name: '源码 (zip)',
-      size: '—',
-      downloads: '—',
-    });
-  }
+  rows.push({
+    key: 'source-zip',
+    name: '源码 (zip)',
+    size: '—',
+    downloads: '—',
+  });
   return h('table', {
     key: 'assets',
     columns: [
@@ -1674,16 +1628,17 @@ function prefixStatusNodes() {
   return nodes;
 }
 
-function releaseCard(release) {
-  var children = [
-    h('text', {
-      key: 'meta',
-      text: 'tag：' + release.tag + (release.title && release.title !== release.tag ? ' · ' + release.title : '') + (release.prerelease ? ' · 预发布' : ''),
-    }),
-    h('text', { key: 'time', text: release.publishedAt ? '发布时间：' + release.publishedAt : '发布时间：—', tone: 'muted' }),
-    assetsTable(release.assets, release.sourceUrl),
-  ];
-  return h('card', { key: 'rel-' + release.key, title: release.title || release.tag }, children);
+function assetsLoadingTable() {
+  return h('table', {
+    key: 'assetsLoading',
+    columns: [
+      { key: 'name', title: '文件名' },
+      { key: 'size', title: '大小' },
+      { key: 'downloads', title: '下载数' },
+    ],
+    rows: [{ key: 'loading', name: '加载中…', size: '—', downloads: '—' }],
+    emptyText: '',
+  });
 }
 
 function detailRefFields(detail) {
@@ -1715,7 +1670,6 @@ function detailNodes(state) {
     h(
       'stack',
       { key: 'sourceRow', direction: 'row', gap: 'sm', align: 'center' },
-      h('text', { key: 'sourceLabel', text: '源码', tone: 'muted' }),
       h('select', {
         key: 'refKind',
         value: refFields.kind,
@@ -1730,28 +1684,13 @@ function detailNodes(state) {
         options: refFields.options,
         disabled: !!refFields.empty,
       }),
-      h('button', {
-        key: 'sourceZip',
-        text: '下载源码 zip',
-        variant: 'primary',
-        disabled: !refFields.value,
-      }),
     ),
   );
 
   if (detail.loading) {
     children.push(
       h('text', { key: 'detailLoading', text: '正在读取仓库 Releases…', tone: 'muted' }),
-      h('table', {
-        key: 'assetsLoading',
-        columns: [
-          { key: 'name', title: '文件名' },
-          { key: 'size', title: '大小' },
-          { key: 'downloads', title: '下载数' },
-        ],
-        rows: [{ key: 'loading', name: '加载中…', size: '—', downloads: '—' }],
-        emptyText: '',
-      }),
+      assetsLoadingTable(),
     );
     return detailShell(children);
   }
@@ -1761,39 +1700,20 @@ function detailNodes(state) {
   }
 
   if (detail.note) children.push(h('text', { key: 'detailNote', text: detail.note, tone: 'warning' }));
-
-  var releases = detail.releases || [];
-  if (releases.length) {
-    var pages = Math.max(1, Math.ceil(releases.length / RELEASE_PAGE_SIZE));
-    var page = Math.min(Math.max(Number(detail.releasePage) || 0, 0), pages - 1);
-    var start = page * RELEASE_PAGE_SIZE;
-    var slice = releases.slice(start, start + RELEASE_PAGE_SIZE);
-    children.push(
-      h('text', { key: 'releaseSummary', text: '共 ' + releases.length + ' 个 Release，第 ' + (page + 1) + '/' + pages + ' 页' }),
-    );
-    var cards = [];
-    for (var i = 0; i < slice.length; i += 1) cards.push(releaseCard(slice[i]));
-    children.push(h('stack', { key: 'releases', gap: 'md' }, cards));
-    if (pages > 1) {
-      children.push(
-        h(
-          'stack',
-          { key: 'pager', direction: 'row', gap: 'sm', align: 'center' },
-          page > 0 ? h('button', { key: 'prev', text: '上一页' }) : null,
-          page + 1 < pages ? h('button', { key: 'next', text: '下一页' }) : null,
-        ),
-      );
-    }
+  if (detail.releaseNote) {
+    children.push(h('text', { key: 'releaseNote', text: detail.releaseNote, tone: 'warning' }));
   }
-  if (detail.hasMore || detail.loadingMore) {
+  if (detail.releaseLoading) {
     children.push(
-      h('button', {
-        key: 'more',
-        text: detail.loadingMore ? '正在加载更多…' : '加载更多 Releases',
-        variant: 'ghost',
-        disabled: !!detail.loadingMore,
-      }),
+      h('text', { key: 'tagReleaseLoading', text: '正在读取 Release 资产…', tone: 'muted' }),
+      assetsLoadingTable(),
     );
+  } else {
+    var selectedAssets =
+      detail.refKind === 'tags' && detail.refVersion && detail.selectedRelease
+        ? detail.selectedRelease.assets || []
+        : [];
+    children.push(assetsTable(selectedAssets));
   }
   return detailShell(children);
 }
@@ -1994,18 +1914,15 @@ function fallbackTree(err) {
   );
 }
 
-function detailFindRelease(detail, key) {
-  if (!detail) return null;
-  for (var i = 0; i < detail.releases.length; i += 1) {
-    if (detail.releases[i].key === key) return detail.releases[i];
-  }
-  return null;
-}
-
 function detailFindAsset(detail, assetKey) {
   if (!detail) return null;
+  var candidates = [];
+  if (detail.selectedRelease) candidates.push(detail.selectedRelease);
   for (var i = 0; i < detail.releases.length; i += 1) {
-    var release = detail.releases[i];
+    if (detail.releases[i] !== detail.selectedRelease) candidates.push(detail.releases[i]);
+  }
+  for (var k = 0; k < candidates.length; k += 1) {
+    var release = candidates[k];
     for (var j = 0; j < release.assets.length; j += 1) {
       if (release.assets[j].key === assetKey) return { release: release, asset: release.assets[j] };
     }
@@ -2126,48 +2043,59 @@ function handleEvent(state, ev) {
     if (state.mode !== 'detail' || !state.detail) return;
     var detail = state.detail;
 
-    if (ev.node === 'root/detail/sourceRow/refKind' && ev.type === 'change') {
+    if (ev.node === 'root/detail/detailCard/sourceRow/refKind' && ev.type === 'change') {
       detail.refKind = ev.value === 'tags' ? 'tags' : 'heads';
-      var versions = detail.refKind === 'tags' ? detail.tags : detail.branches;
-      detail.refVersion = versions && versions.length ? versions[0] : detail.refKind === 'heads' ? detail.repo.defaultBranch : '';
+      if (detail.refKind === 'tags') {
+        detail.refVersion = detail.tags && detail.tags.length ? detail.tags[0] : '';
+      } else {
+        var branchList = detail.branches || [];
+        detail.refVersion =
+          branchList.indexOf(detail.repo.defaultBranch) >= 0
+            ? detail.repo.defaultBranch
+            : branchList.length
+              ? branchList[0]
+              : detail.repo.defaultBranch || 'main';
+      }
+      var tag = resolveSelectedRelease(detail);
+      refreshSearchViews();
+      if (tag) {
+        scheduleTagReleaseFetch(
+          state,
+          detail,
+          tag,
+          readSettings(),
+          API_ROOT + '/repos/' + encodeRepoSegments(detail.repo.fullName),
+          Date.now(),
+        );
+      }
       return;
     }
-    if (ev.node === 'root/detail/sourceRow/refVersion' && ev.type === 'change') {
+    if (ev.node === 'root/detail/detailCard/sourceRow/refVersion' && ev.type === 'change') {
       detail.refVersion = typeof ev.value === 'string' ? ev.value : '';
+      var tag = resolveSelectedRelease(detail);
+      refreshSearchViews();
+      if (tag) {
+        scheduleTagReleaseFetch(
+          state,
+          detail,
+          tag,
+          readSettings(),
+          API_ROOT + '/repos/' + encodeRepoSegments(detail.repo.fullName),
+          Date.now(),
+        );
+      }
       return;
     }
-    if (ev.node === 'root/detail/sourceRow/sourceZip' && ev.type === 'press') {
-      var kind = detail.refKind === 'tags' ? 'tags' : 'heads';
-      var ref = String(detail.refVersion || '') || (kind === 'heads' ? detail.repo.defaultBranch || 'main' : '');
-      if (!ref) return;
-      addDownload(
-        sourceZipUrl(detail.repo.fullName, kind, ref),
-        detail.repo.fullName + ' ' + (kind === 'tags' ? '标签 ' : '分支 ') + ref + ' 源码 zip',
-      );
-      return;
-    }
-    if (ev.node === 'root/detail/more' && ev.type === 'press') {
-      loadMoreReleases(state);
-      return;
-    }
-    if (ev.node === 'root/detail/pager/prev' && ev.type === 'press') {
-      detail.releasePage = Math.max(0, (Number(detail.releasePage) || 0) - 1);
-      return;
-    }
-    if (ev.node === 'root/detail/pager/next' && ev.type === 'press') {
-      detail.releasePage = (Number(detail.releasePage) || 0) + 1;
-      return;
-    }
-
-    var relPrefix = 'root/detail/releases/rel-';
-    if (ev.node.indexOf(relPrefix) === 0 && ev.type === 'rowAction' && ev.node.slice(-7) === '/assets') {
+    if (ev.node === 'root/detail/detailCard/assets' && ev.type === 'rowAction') {
       if (ev.action !== 'download') return;
       if (ev.key === 'source-zip') {
-        var sourceKey = ev.node.slice(relPrefix.length, ev.node.length - 7);
-        var sourceRelease = detailFindRelease(detail, sourceKey);
-        if (sourceRelease && sourceRelease.sourceUrl) {
-          addDownload(sourceRelease.sourceUrl, detail.repo.fullName + ' ' + sourceRelease.tag + ' 源码 zip');
-        }
+        var kind = detail.refKind === 'tags' ? 'tags' : 'heads';
+        var ref = String(detail.refVersion || '') || (kind === 'heads' ? detail.repo.defaultBranch || 'main' : '');
+        if (!ref) return;
+        addDownload(
+          sourceZipUrl(detail.repo.fullName, kind, ref),
+          detail.repo.fullName + ' ' + (kind === 'tags' ? '标签 ' : '分支 ') + ref + ' 源码 zip',
+        );
         return;
       }
       var hit = detailFindAsset(detail, ev.key);

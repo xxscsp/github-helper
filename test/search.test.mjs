@@ -77,7 +77,12 @@ const RELEASE_ONE = {
   ],
 };
 
-function makeRepoPlugin({ releases = [RELEASE_ONE], defaultBranch = 'main', tags = [{ name: 'v1.2.0' }, { name: 'v9.9.9' }] } = {}) {
+function makeRepoPlugin({
+  releases = [RELEASE_ONE],
+  defaultBranch = 'main',
+  tags = [{ name: 'v1.2.0' }, { name: 'v9.9.9' }],
+  tagReleases = {},
+} = {}) {
   return loadPlugin(async (opts) => {
     if (opts.url.includes('/search/repositories')) {
       return jsonResponse(200, { total_count: 0, items: [] });
@@ -90,6 +95,14 @@ function makeRepoPlugin({ releases = [RELEASE_ONE], defaultBranch = 'main', tags
     }
     if (opts.url.includes('/tags?')) {
       return jsonResponse(200, tags);
+    }
+    const tagMatch = /\/releases\/tags\/([^/?]+)/.exec(opts.url);
+    if (tagMatch) {
+      const tag = decodeURIComponent(tagMatch[1]);
+      if (tagReleases[tag]) return jsonResponse(200, tagReleases[tag]);
+      const hit = releases.find((release) => release.tag_name === tag);
+      if (hit) return jsonResponse(200, hit);
+      return jsonResponse(404, { message: 'Not Found' });
     }
     if (opts.url.includes('/releases?')) {
       const pageMatch = /[?&]page=(\d+)/.exec(opts.url);
@@ -317,19 +330,27 @@ test('查看仓库首帧先渲染源码骨架与资产占位行', async () => {
   assert.equal(find(tree, (n) => n.k === 'heading' && n.p.text === 'zerx-lab/FluxDown'), null, '详情不再显示仓库标题');
   const detailCard = find(tree, (n) => n.p.key === 'detailCard');
   assert.ok(detailCard, '详情主体是一张卡');
+  assert.equal(detailCard.c[0].p.key, 'sourceRow', '源码行是详情卡第一行');
   assert.ok(find(detailCard, (n) => n.p.key === 'sourceRow'), '源码行在详情卡内');
+  assert.equal(find(detailCard, (n) => n.p.key === 'sourceLabel'), null, '不再显示「源码」标签文字');
+  assert.equal(find(detailCard, (n) => n.p.key === 'sourceZip'), null, '不再有独立的源码下载按钮');
   assert.equal(find(detailCard, (n) => n.p.key === 'refKind').p.value, 'heads');
   assert.equal(find(detailCard, (n) => n.p.key === 'refVersion').p.value, 'main', '版本下拉应默认选中默认分支');
   const placeholder = find(tree, (n) => n.k === 'table' && n.p.key === 'assetsLoading');
   assert.ok(placeholder, '资产表应显示占位行');
   assert.equal(placeholder.p.rows[0].name, '加载中…');
-  assert.match(collectText(tree).join(' '), /下载源码 zip/);
+  assert.doesNotMatch(collectText(tree).join(' '), /下载源码 zip/);
 
   plugin.clock.advance(0);
   await waitFor(() => typeof resolveReleases === 'function', 1000, 'Releases 请求启动');
   resolveReleases(jsonResponse(200, []));
   await waitFor(() => state.detail.loading === false, 1000, 'Releases 加载完成');
-  assert.equal(find(view.render(state), (n) => n.p.key === 'assetsLoading'), null);
+  const done = view.render(state);
+  assert.equal(find(done, (n) => n.p.key === 'assetsLoading'), null);
+  const assets = find(done, (n) => n.k === 'table' && n.p.key === 'assets');
+  assert.ok(assets, '加载完成后始终有一张资产表');
+  assert.equal(assets.p.rows.length, 1);
+  assert.equal(assets.p.rows[0].key, 'source-zip');
 });
 
 test('查看仓库命中缓存时不再 fetch', async () => {
@@ -645,7 +666,7 @@ test('403 配额错误显示 callout 且树合法', async () => {
   assert.match(collectText(tree).join(' '), /配额|rate limit|403/i);
 });
 
-test('仓库地址自动切换 tab 并进入详情，源码 zip 与资产都提交原始 URL', async () => {
+test('仓库详情默认选中第一个标签并显示该 Release 资产表', async () => {
   const plugin = makeRepoPlugin();
   const view = plugin.view('search');
   const state = await view.init(makeCtx());
@@ -660,13 +681,28 @@ test('仓库地址自动切换 tab 并进入详情，源码 zip 与资产都提�
   assert.equal(state.mode, 'detail');
   assert.equal(state.detail.repo.fullName, 'zerx-lab/FluxDown');
   assert.equal(state.detail.releases.length, 1);
+  assert.equal(state.detail.refKind, 'tags');
+  assert.equal(state.detail.refVersion, 'v1.2.0');
   assert.ok(!plugin.calls.some((call) => call.url.includes('/search/repositories')), '不应走关键词搜索');
 
   let tree = view.render(state);
   validateTree(tree);
   assert.equal(find(tree, (n) => n.k === 'tabs').p.value, 'repo');
   assert.equal(find(tree, (n) => n.p.key === 'repoInput').p.value, 'https://github.com/zerx-lab/FluxDown');
-  assert.match(collectText(tree).join(' '), /v1\.2\.0/);
+  const text = collectText(tree).join(' ');
+  assert.doesNotMatch(text, /tag：/);
+  assert.doesNotMatch(text, /发布时间：/);
+  assert.doesNotMatch(text, /下载源码 zip/);
+  assert.equal(find(tree, (n) => n.p.key === 'releaseSummary'), null, '不渲染 Release 数量/页码文本');
+  assert.equal(find(tree, (n) => n.p.key === 'sourceLabel'), null, '不显示「源码」标签文字');
+  assert.equal(find(tree, (n) => n.p.key === 'sourceZip'), null, '没有独立下载按钮');
+  assert.equal(find(tree, (n) => n.p.key === 'rel-101'), null, '不渲染多个 Release 卡片');
+  assert.equal(find(tree, (n) => n.p.key === 'pager'), null, '没有分页');
+  assert.equal(find(tree, (n) => n.p.key === 'more'), null, '没有加载更多');
+  const detailCard = find(tree, (n) => n.p.key === 'detailCard');
+  assert.equal(detailCard.c[0].p.key, 'sourceRow');
+  assert.equal(find(detailCard, (n) => n.p.key === 'refKind').p.value, 'tags');
+  assert.equal(find(detailCard, (n) => n.p.key === 'refVersion').p.value, 'v1.2.0');
 
   const assets = find(tree, (n) => n.k === 'table' && n.p.key === 'assets');
   assert.equal(assets.p.rows.length, 2);
@@ -676,40 +712,57 @@ test('仓库地址自动切换 tab 并进入详情，源码 zip 与资产都提�
   assert.equal(assets.p.rows[0].downloads, '7');
   assert.equal(assets.p.rows[1].key, 'source-zip');
   assert.equal(assets.p.rows[1].name, '源码 (zip)');
+  assert.equal(assets.p.rows[1].size, '—');
+  assert.equal(assets.p.rows[1].downloads, '—');
 
   await event(plugin, view, state, {
-    node: 'root/detail/sourceRow/sourceZip',
-    type: 'press',
-  });
-  assert.equal(
-    plugin.created[0].request.url,
-    'https://github.com/zerx-lab/FluxDown/archive/refs/heads/main.zip',
-  );
-
-  await event(plugin, view, state, {
-    node: 'root/detail/releases/rel-101/assets',
+    node: 'root/detail/detailCard/assets',
     type: 'rowAction',
     key: 'source-zip',
     action: 'download',
   });
   assert.equal(
-    plugin.created[1].request.url,
+    plugin.created[0].request.url,
     'https://github.com/zerx-lab/FluxDown/archive/refs/tags/v1.2.0.zip',
   );
 
   await event(plugin, view, state, {
-    node: 'root/detail/releases/rel-101/assets',
+    node: 'root/detail/detailCard/assets',
     type: 'rowAction',
     key: '9',
     action: 'download',
   });
   assert.equal(
-    plugin.created[2].request.url,
+    plugin.created[1].request.url,
     'https://github.com/zerx-lab/FluxDown/releases/download/v1.2.0/app.zip',
+  );
+
+  await event(plugin, view, state, {
+    node: 'root/detail/detailCard/sourceRow/refKind',
+    type: 'change',
+    value: 'heads',
+  });
+  assert.equal(state.detail.refKind, 'heads');
+  assert.equal(state.detail.refVersion, 'main');
+  assert.equal(state.detail.selectedRelease, null);
+  tree = view.render(state);
+  validateTree(tree);
+  const branchAssets = find(tree, (n) => n.k === 'table' && n.p.key === 'assets');
+  assert.equal(branchAssets.p.rows.length, 1, '选分支时资产表只有源码行');
+  assert.equal(branchAssets.p.rows[0].key, 'source-zip');
+  await event(plugin, view, state, {
+    node: 'root/detail/detailCard/assets',
+    type: 'rowAction',
+    key: 'source-zip',
+    action: 'download',
+  });
+  assert.equal(
+    plugin.created[2].request.url,
+    'https://github.com/zerx-lab/FluxDown/archive/refs/heads/main.zip',
   );
 });
 
-test('仓库输入支持 git@、ssh、.git、/tree/ branch 预填与自定义 tags', async () => {
+test('仓库输入支持 git@、ssh、.git、/tree/ 与分支/标签切换', async () => {
   const plugin = makeRepoPlugin();
   const view = plugin.view('search');
   const state = await view.init(makeCtx());
@@ -727,12 +780,38 @@ test('仓库输入支持 git@、ssh、.git、/tree/ branch 预填与自定义 ta
     value: 'ssh://github.com/zerx-lab/FluxDown/tree/dev',
   });
   assert.equal(state.detail.repo.branchHint, 'dev');
-  assert.equal(find(view.render(state), (n) => n.p.key === 'refVersion').p.value, 'dev');
+  assert.equal(state.detail.refKind, 'tags', '有标签时默认选中最新标签');
+  assert.equal(find(view.render(state), (n) => n.p.key === 'refVersion').p.value, 'v1.2.0');
 
-  await event(plugin, view, state, { node: 'root/detail/sourceRow/refKind', type: 'change', value: 'tags' });
+  await event(plugin, view, state, { node: 'root/detail/detailCard/sourceRow/refKind', type: 'change', value: 'heads' });
+  assert.equal(state.detail.refVersion, 'main', '切到分支默认选默认分支');
+  await event(plugin, view, state, {
+    node: 'root/detail/detailCard/assets',
+    type: 'rowAction',
+    key: 'source-zip',
+    action: 'download',
+  });
+  assert.equal(
+    plugin.created[0].request.url,
+    'https://github.com/zerx-lab/FluxDown/archive/refs/heads/main.zip',
+  );
+
+  await event(plugin, view, state, { node: 'root/detail/detailCard/sourceRow/refKind', type: 'change', value: 'tags' });
   assert.equal(state.detail.refVersion, 'v1.2.0', '切到标签后自动选中第一个标签');
-  await event(plugin, view, state, { node: 'root/detail/sourceRow/refVersion', type: 'change', value: 'v9.9.9' });
-  await event(plugin, view, state, { node: 'root/detail/sourceRow/sourceZip', type: 'press' });
+  await event(plugin, view, state, { node: 'root/detail/detailCard/sourceRow/refVersion', type: 'change', value: 'v9.9.9' });
+  assert.equal(state.detail.releaseLoading, false);
+  assert.equal(state.detail.selectedRelease, null);
+  assert.equal(state.detail.releaseNote, '');
+  assert.equal(
+    plugin.calls.filter((call) => call.url.includes('/releases/tags/v9.9.9')).length,
+    1,
+  );
+  await event(plugin, view, state, {
+    node: 'root/detail/detailCard/assets',
+    type: 'rowAction',
+    key: 'source-zip',
+    action: 'download',
+  });
   assert.equal(
     plugin.created[plugin.created.length - 1].request.url,
     'https://github.com/zerx-lab/FluxDown/archive/refs/tags/v9.9.9.zip',
@@ -749,14 +828,25 @@ test('没有标签时切到标签显示提示并禁用源码下载', async () =>
     value: 'zerx-lab/FluxDown',
   });
 
-  await event(plugin, view, state, { node: 'root/detail/sourceRow/refKind', type: 'change', value: 'tags' });
+  await event(plugin, view, state, { node: 'root/detail/detailCard/sourceRow/refKind', type: 'change', value: 'tags' });
   const tree = view.render(state);
   validateTree(tree);
   const version = find(tree, (n) => n.p.key === 'refVersion');
   assert.equal(version.p.value, '');
   assert.equal(version.p.disabled, true);
   assert.equal(JSON.stringify(version.p.options), JSON.stringify([{ value: '', label: '没有标签' }]));
-  assert.equal(find(tree, (n) => n.p.key === 'sourceZip').p.disabled, true);
+  assert.equal(find(tree, (n) => n.p.key === 'sourceZip'), null);
+  const assets = find(tree, (n) => n.k === 'table' && n.p.key === 'assets');
+  assert.equal(assets.p.rows.length, 1);
+  assert.equal(assets.p.rows[0].key, 'source-zip');
+  const before = plugin.created.length;
+  await event(plugin, view, state, {
+    node: 'root/detail/detailCard/assets',
+    type: 'rowAction',
+    key: 'source-zip',
+    action: 'download',
+  });
+  assert.equal(plugin.created.length, before, '没有标签时源码下载不提交任务');
 });
 
 test('手动切换两个 tab，关键词输入切回搜索 tab', async () => {
@@ -789,8 +879,8 @@ test('手动切换两个 tab，关键词输入切回搜索 tab', async () => {
   assert.equal(state.detail.repo.fullName, 'zerx-lab/FluxDown');
 });
 
-test('没有 Release 时回退默认分支源码 zip', async () => {
-  const plugin = makeRepoPlugin({ releases: [], defaultBranch: 'trunk' });
+test('没有标签和 Release 时回退默认分支源码 zip', async () => {
+  const plugin = makeRepoPlugin({ releases: [], defaultBranch: 'trunk', tags: [] });
   const view = plugin.view('search');
   const state = await view.init(makeCtx());
   await event(plugin, view, state, {
@@ -800,17 +890,174 @@ test('没有 Release 时回退默认分支源码 zip', async () => {
   });
   const tree = view.render(state);
   validateTree(tree);
-  assert.match(collectText(tree).join(' '), /没有发布 Release/);
+  assert.doesNotMatch(collectText(tree).join(' '), /没有发布 Release/);
+  assert.equal(state.detail.refKind, 'heads');
   assert.equal(find(tree, (n) => n.p.key === 'refVersion').p.value, 'trunk');
+  const assets = find(tree, (n) => n.k === 'table' && n.p.key === 'assets');
+  assert.equal(assets.p.rows.length, 1);
+  assert.equal(assets.p.rows[0].key, 'source-zip');
 
-  await event(plugin, view, state, { node: 'root/detail/sourceRow/sourceZip', type: 'press' });
+  await event(plugin, view, state, {
+    node: 'root/detail/detailCard/assets',
+    type: 'rowAction',
+    key: 'source-zip',
+    action: 'download',
+  });
   assert.equal(
     plugin.created[0].request.url,
     'https://github.com/zerx-lab/FluxDown/archive/refs/heads/trunk.zip',
   );
 });
 
-test('Release 超过一页时详情分页', async () => {
+test('切换标签：列表找不到时按标签请求 Release，占位后显示资产并缓存', async () => {
+  const release999 = {
+    id: 202,
+    tag_name: 'v9.9.9',
+    name: '9.9.9',
+    published_at: '2026-12-01T08:00:00Z',
+    prerelease: false,
+    assets: [
+      {
+        id: 10,
+        name: 'extra.zip',
+        size: 999,
+        download_count: 3,
+        browser_download_url: 'https://github.com/zerx-lab/FluxDown/releases/download/v9.9.9/extra.zip',
+      },
+    ],
+  };
+  const plugin = makeRepoPlugin({ tagReleases: { 'v9.9.9': release999 } });
+  const view = plugin.view('search');
+  const state = await view.init(makeCtx());
+  await event(plugin, view, state, {
+    node: 'root/repoBar/repoInput',
+    type: 'submit',
+    value: 'zerx-lab/FluxDown',
+  });
+  assert.equal(state.detail.refVersion, 'v1.2.0');
+  assert.equal(
+    plugin.calls.filter((call) => call.url.includes('/releases/tags/')).length,
+    0,
+    '首屏 releases 已包含默认标签时不额外请求',
+  );
+
+  const returned = view.event(state, {
+    node: 'root/detail/detailCard/sourceRow/refVersion',
+    type: 'change',
+    value: 'v9.9.9',
+  });
+  assert.equal(typeof returned?.then, 'undefined', '事件非阻塞');
+  assert.equal(state.detail.refVersion, 'v9.9.9');
+  assert.equal(state.detail.releaseLoading, true);
+  assert.equal(state.detail.selectedRelease, null);
+  let tree = view.render(state);
+  validateTree(tree);
+  assert.ok(find(tree, (n) => n.k === 'table' && n.p.key === 'assetsLoading'), '先显示加载占位');
+  assert.equal(find(tree, (n) => n.k === 'table' && n.p.key === 'assets'), null);
+
+  await flushTimers(plugin);
+  assert.equal(state.detail.releaseLoading, false);
+  assert.equal(state.detail.selectedRelease.tag, 'v9.9.9');
+  tree = view.render(state);
+  validateTree(tree);
+  let assets = find(tree, (n) => n.k === 'table' && n.p.key === 'assets');
+  assert.equal(assets.p.rows.length, 2);
+  assert.equal(assets.p.rows[0].key, '10');
+  assert.equal(assets.p.rows[0].name, 'extra.zip');
+  assert.equal(assets.p.rows[1].key, 'source-zip');
+  assert.equal(
+    plugin.calls.filter((call) => call.url.includes('/releases/tags/v9.9.9')).length,
+    1,
+  );
+
+  await event(plugin, view, state, {
+    node: 'root/detail/detailCard/sourceRow/refVersion',
+    type: 'change',
+    value: 'v1.2.0',
+  });
+  await event(plugin, view, state, {
+    node: 'root/detail/detailCard/sourceRow/refVersion',
+    type: 'change',
+    value: 'v9.9.9',
+  });
+  assert.equal(
+    plugin.calls.filter((call) => call.url.includes('/releases/tags/v9.9.9')).length,
+    1,
+    '再次切回命中 5 分钟标签缓存',
+  );
+  assets = find(view.render(state), (n) => n.k === 'table' && n.p.key === 'assets');
+  assert.equal(assets.p.rows[0].key, '10');
+
+  await event(plugin, view, state, {
+    node: 'root/detail/detailCard/assets',
+    type: 'rowAction',
+    key: '10',
+    action: 'download',
+  });
+  assert.equal(
+    plugin.created[plugin.created.length - 1].request.url,
+    'https://github.com/zerx-lab/FluxDown/releases/download/v9.9.9/extra.zip',
+  );
+});
+
+test('标签没有对应 Release 时不报错且只显示源码行', async () => {
+  const plugin = makeRepoPlugin();
+  const view = plugin.view('search');
+  const state = await view.init(makeCtx());
+  await event(plugin, view, state, {
+    node: 'root/repoBar/repoInput',
+    type: 'submit',
+    value: 'zerx-lab/FluxDown',
+  });
+  await event(plugin, view, state, {
+    node: 'root/detail/detailCard/sourceRow/refVersion',
+    type: 'change',
+    value: 'v9.9.9',
+  });
+  assert.equal(state.detail.releaseLoading, false);
+  assert.equal(state.detail.selectedRelease, null);
+  assert.equal(state.detail.releaseNote, '');
+  const tree = view.render(state);
+  validateTree(tree);
+  assert.equal(find(tree, (n) => n.p.key === 'releaseNote'), null);
+  assert.equal(find(tree, (n) => n.p.key === 'detailError'), null);
+  const assets = find(tree, (n) => n.k === 'table' && n.p.key === 'assets');
+  assert.equal(assets.p.rows.length, 1);
+  assert.equal(assets.p.rows[0].key, 'source-zip');
+});
+
+test('标签 Release 没有资产时资产表只有源码行', async () => {
+  const release999 = {
+    id: 202,
+    tag_name: 'v9.9.9',
+    name: '9.9.9',
+    published_at: '2026-12-01T08:00:00Z',
+    prerelease: false,
+    assets: [],
+  };
+  const plugin = makeRepoPlugin({ tagReleases: { 'v9.9.9': release999 } });
+  const view = plugin.view('search');
+  const state = await view.init(makeCtx());
+  await event(plugin, view, state, {
+    node: 'root/repoBar/repoInput',
+    type: 'submit',
+    value: 'zerx-lab/FluxDown',
+  });
+  await event(plugin, view, state, {
+    node: 'root/detail/detailCard/sourceRow/refVersion',
+    type: 'change',
+    value: 'v9.9.9',
+  });
+  const tree = view.render(state);
+  validateTree(tree);
+  assert.ok(state.detail.selectedRelease);
+  const assets = find(tree, (n) => n.k === 'table' && n.p.key === 'assets');
+  assert.equal(assets.p.rows.length, 1);
+  assert.equal(assets.p.rows[0].key, 'source-zip');
+  assert.equal(find(tree, (n) => n.p.key === 'detailError'), null);
+});
+
+test('多个 Release 不渲染分页/加载更多，只显示选中标签资产', async () => {
   const releases = Array.from({ length: 55 }, (_, index) => ({
     id: 500 + index,
     tag_name: 'v' + index,
@@ -819,7 +1066,7 @@ test('Release 超过一页时详情分页', async () => {
     prerelease: false,
     assets: [],
   }));
-  const plugin = makeRepoPlugin({ releases });
+  const plugin = makeRepoPlugin({ releases, tags: [{ name: 'v0' }] });
   plugin.settings.verbose = true;
   const view = plugin.view('search');
   const state = await view.init(makeCtx());
@@ -829,40 +1076,18 @@ test('Release 超过一页时详情分页', async () => {
     value: 'https://github.com/zerx-lab/FluxDown',
   });
   assert.equal(state.detail.releases.length, 10);
-  assert.equal(state.detail.hasMore, true);
-  await waitFor(
-    () => plugin.logs.some((entry) => String(entry[1]).includes('[cache] release prefetch')),
-    1000,
-    '预取第 2 页',
-  );
-  assert.ok(find(view.render(state), (n) => n.p.key === 'more'));
+  assert.equal(plugin.calls.filter((call) => call.url.includes('/releases?')).length, 1);
+  assert.ok(!plugin.logs.some((entry) => String(entry[1]).includes('release prefetch')));
 
-  // 首屏只拉一页；55 条 = 首屏 10 条 + 4 次满页 + 1 次不满页。
-  await event(plugin, view, state, { node: 'root/detail/more', type: 'press' });
-  assert.match(state.status, /缓存，耗时 \d+ ms/);
-  assert.ok(plugin.logs.some((entry) => String(entry[1]).includes('[cache] release page hit')));
-  for (let i = 1; i < 5; i += 1) {
-    await event(plugin, view, state, { node: 'root/detail/more', type: 'press' });
-  }
-  assert.equal(state.detail.releases.length, 55);
-  assert.equal(state.detail.hasMore, false);
-  assert.equal(
-    plugin.calls.filter((call) => call.url.includes('/releases?')).length,
-    6,
-  );
-
-  let tree = view.render(state);
+  const tree = view.render(state);
   validateTree(tree);
-  const detailCard = find(tree, (n) => n.p.key === 'detailCard');
-  assert.ok(find(detailCard, (n) => n.p.key === 'sourceRow'), '源码行与 Releases 同卡');
-  assert.ok(find(detailCard, (n) => n.p.key === 'rel-509'), 'Release 卡片在详情卡内');
-  assert.equal(find(tree, (n) => n.p.key === 'rel-510'), null);
-  assert.ok(find(detailCard, (n) => n.p.key === 'next'));
-
-  await event(plugin, view, state, { node: 'root/detail/pager/next', type: 'press' });
-  tree = view.render(state);
-  validateTree(tree);
-  assert.ok(find(tree, (n) => n.p.key === 'rel-510'));
+  assert.equal(find(tree, (n) => n.p.key === 'more'), null);
+  assert.equal(find(tree, (n) => n.p.key === 'pager'), null);
+  assert.equal(find(tree, (n) => n.p.key === 'releaseSummary'), null);
+  assert.equal(find(tree, (n) => n.p.key === 'rel-500'), null);
+  const assets = find(tree, (n) => n.k === 'table' && n.p.key === 'assets');
+  assert.equal(assets.p.rows.length, 1);
+  assert.equal(assets.p.rows[0].key, 'source-zip');
 });
 
 test('status 0 自动重试一次，成功后显示真实耗时', async () => {
@@ -918,7 +1143,7 @@ test('status 0 重试仍失败时报告超时且不再降级请求', async () =>
   assert.equal(releaseAttempts, 2, '只重试一次');
   assert.equal(state.detail.loading, false);
   assert.match(state.status, /读取 Releases 失败：net:timeout（超时 \d+\.\d s）/);
-  assert.match(state.detail.note, /读取 Releases 失败：net:timeout（超时 \d+\.\d s），可点下方按钮重试。/);
+  assert.match(state.detail.note, /读取 Releases 失败：net:timeout（超时 \d+\.\d s）/);
   assert.ok(!plugin.calls.some((call) => /per_page=1(?:&|$)/.test(call.url)), '不再发 1 条降级请求');
 
   await event(plugin, view, state, {
