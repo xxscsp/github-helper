@@ -12,7 +12,7 @@ function withCache(best, order) {
 
 test('resolver 只改写下载型 GitHub URL，blob 转 raw', async () => {
   const { resolve, calls } = loadResolver({
-    settings: { prefixes: '' },
+    config: { prefixes: ['https://p.example'] },
     storage: withCache('https://p.example', ['https://p.example']),
   });
 
@@ -83,7 +83,7 @@ test('resolver 对非下载路径返回 null', async () => {
 });
 
 test('无缓存且未配置前缀时直连，不探测', async () => {
-  const { resolve, calls } = loadResolver({ settings: { prefixes: '' }, storage: {} });
+  const { resolve, calls } = loadResolver({ config: { prefixes: [] }, storage: {} });
   assert.equal(
     (await resolve({ url: 'https://github.com/o/r/archive/refs/heads/main.zip' })).url,
     'https://github.com/o/r/archive/refs/heads/main.zip',
@@ -97,7 +97,7 @@ test('无缓存且未配置前缀时直连，不探测', async () => {
 
 test('无缓存时按设置顺序试前两个前缀，第二个可用就用它并写缓存', async () => {
   const { resolve, calls, store } = loadResolver({
-    settings: { prefixes: 'https://p1.example\nhttps://p2.example\nhttps://p3.example' },
+    config: { prefixes: ['https://p1.example', 'https://p2.example', 'https://p3.example'] },
     storage: {},
     fetchImpl: async (opts) =>
       opts.url.startsWith('https://p2.example/')
@@ -122,7 +122,7 @@ test('无缓存时按设置顺序试前两个前缀，第二个可用就用它�
 
 test('无缓存时最多试两个前缀，都失败则直连并写负缓存', async () => {
   const { resolve, calls, store } = loadResolver({
-    settings: { prefixes: 'https://p1.example\nhttps://p2.example\nhttps://p3.example' },
+    config: { prefixes: ['https://p1.example', 'https://p2.example', 'https://p3.example'] },
     storage: {},
     fetchImpl: async () => ({ status: 503, headers: {}, body: '', truncated: false }),
   });
@@ -148,6 +148,7 @@ test('缓存过期时复核失败，验证并换 order 下一个', async () => {
     reasons: {},
   });
   const { resolve, calls } = loadResolver({
+    config: { prefixes: ['https://p1.example', 'https://p2.example'] },
     storage: { 'prefixes:v1': stale },
     fetchImpl: async (opts) =>
       opts.url.startsWith('https://p2.example/')
@@ -174,6 +175,7 @@ test('缓存过期、复核失败且没有后备时直连', async () => {
     reasons: {},
   });
   const { resolve } = loadResolver({
+    config: { prefixes: ['https://p1.example'] },
     storage: { 'prefixes:v1': stale },
     fetchImpl: async () => ({ status: 503, headers: {}, body: '', truncated: false }),
   });
@@ -183,7 +185,7 @@ test('缓存过期、复核失败且没有后备时直连', async () => {
   );
 });
 
-test('关闭探测时缓存过期也不复核', async () => {
+test('缓存过期且 cfg 没有前缀时直连，不探测', async () => {
   const stale = JSON.stringify({
     best: 'https://p1.example',
     order: ['https://p1.example'],
@@ -192,18 +194,19 @@ test('关闭探测时缓存过期也不复核', async () => {
     reasons: {},
   });
   const { resolve, calls } = loadResolver({
-    settings: { probeEnabled: false },
+    config: { prefixes: [] },
     storage: { 'prefixes:v1': stale },
   });
   assert.equal(
     (await resolve({ url: 'https://github.com/o/r/archive/refs/heads/main.zip' })).url,
-    'https://p1.example/https://github.com/o/r/archive/refs/heads/main.zip',
+    'https://github.com/o/r/archive/refs/heads/main.zip',
   );
   assert.equal(calls.length, 0);
 });
 
 test('前缀末尾斜杠不会产生双斜杠', async () => {
   const { resolve } = loadResolver({
+    config: { prefixes: ['https://p.example'] },
     storage: {
       'prefixes:v1': JSON.stringify({ best: 'https://p.example/', order: ['https://p.example/'], checkedAt: Date.now() }),
     },
@@ -222,4 +225,135 @@ test('resolve 在取消信号下返回 null', async () => {
     await resolve({ url: 'https://github.com/o/r/archive/refs/heads/main.zip', signal: controller.signal }),
     null,
   );
+});
+
+const SIGNED_ASSET =
+  'https://release-assets.githubusercontent.com/github-production-release-asset/123456/9f8e7d?sp=r&sv=2024-11-04&sr=b&se=2026-12-31T00%3A00%3A00Z&sig=q%2FAb%3D&jwt=eyJhbGciOiJIUzI1NiJ9';
+
+test('签名资产 URL 前缀返回 206 时改写并原样保留 query', async () => {
+  const { resolve, calls } = loadResolver({
+    config: { prefixes: ['https://p.example'] },
+    storage: withCache('https://p.example', ['https://p.example']),
+    fetchImpl: async () => ({ status: 206, headers: {}, body: '', truncated: false }),
+  });
+
+  assert.equal((await resolve({ url: SIGNED_ASSET })).url, 'https://p.example/' + SIGNED_ASSET);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, 'https://p.example/' + SIGNED_ASSET);
+  assert.ok(calls[0].url.includes('sig=q%2FAb%3D'), 'query 里的签名必须保留');
+  assert.ok(calls[0].url.includes('se=2026-12-31T00%3A00%3A00Z'));
+  assert.equal(calls[0].method, 'GET');
+  assert.equal(calls[0].headers.range, 'bytes=0-0');
+});
+
+test('签名资产 URL 前缀返回 403 时直连，best/order/failed 不变，第二次不再试', async () => {
+  const { resolve, calls, store } = loadResolver({
+    config: { prefixes: ['https://p.example'] },
+    storage: withCache('https://p.example', ['https://p.example']),
+    fetchImpl: async () => ({ status: 403, headers: {}, body: '', truncated: false }),
+  });
+
+  assert.equal((await resolve({ url: SIGNED_ASSET })).url, SIGNED_ASSET);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, 'https://p.example/' + SIGNED_ASSET);
+
+  const cache = JSON.parse(store.get('prefixes:v1'));
+  assert.equal(cache.best, 'https://p.example');
+  assert.deepEqual(cache.order, ['https://p.example']);
+  assert.deepEqual(cache.failed, []);
+  assert.deepEqual(cache.assetBlocked, { 'https://p.example': true });
+
+  // assetBlocked 命中：同样的签名 URL 不再多打请求。
+  assert.equal((await resolve({ url: SIGNED_ASSET })).url, SIGNED_ASSET);
+  assert.equal(calls.length, 1);
+});
+
+test('签名资产 URL 即使缓存过期也只试 chosen 一个前缀', async () => {
+  const stale = JSON.stringify({
+    best: 'https://p1.example',
+    order: ['https://p1.example', 'https://p2.example'],
+    checkedAt: 1,
+    failed: [],
+    reasons: {},
+  });
+  const { resolve, calls } = loadResolver({
+    config: { prefixes: ['https://p1.example', 'https://p2.example'] },
+    storage: { 'prefixes:v1': stale },
+    fetchImpl: async () => ({ status: 403, headers: {}, body: '', truncated: false }),
+  });
+
+  assert.equal((await resolve({ url: SIGNED_ASSET })).url, SIGNED_ASSET);
+  assert.equal(calls.length, 1, '不能退回普通探测流程');
+  assert.equal(calls[0].url, 'https://p1.example/' + SIGNED_ASSET);
+});
+
+test('签名资产 URL 的 assetBlocked 是脏数据时按缺失处理', async () => {
+  const { resolve, calls, store } = loadResolver({
+    config: { prefixes: ['https://p.example'] },
+    storage: {
+      'prefixes:v1': JSON.stringify({
+        best: 'https://p.example',
+        order: ['https://p.example'],
+        checkedAt: Date.now(),
+        failed: [],
+        reasons: {},
+        assetBlocked: ['https://p.example'],
+      }),
+    },
+    fetchImpl: async () => ({ status: 206, headers: {}, body: '', truncated: false }),
+  });
+
+  assert.equal((await resolve({ url: SIGNED_ASSET })).url, 'https://p.example/' + SIGNED_ASSET);
+  assert.equal(calls.length, 1);
+  // 成功路径不写缓存：脏值既不被信任、也不会被当成阻塞。
+  assert.deepEqual(JSON.parse(store.get('prefixes:v1')).assetBlocked, ['https://p.example']);
+});
+
+test('非签名下载 URL 与 media 直链不额外请求', async () => {
+  const { resolve, calls } = loadResolver({
+    config: { prefixes: ['https://p.example'] },
+    storage: withCache('https://p.example', ['https://p.example']),
+    fetchImpl: async () => ({ status: 206, headers: {}, body: '', truncated: false }),
+  });
+
+  assert.equal(
+    (await resolve({ url: 'https://github.com/o/r/releases/download/v1/x.zip' })).url,
+    'https://p.example/https://github.com/o/r/releases/download/v1/x.zip',
+  );
+  assert.equal(
+    (await resolve({ url: 'https://media.githubusercontent.com/media/o/r/main/a.bin?raw=1' })).url,
+    'https://p.example/https://media.githubusercontent.com/media/o/r/main/a.bin?raw=1',
+  );
+  // 没有 sig/se 的 release-assets 地址按普通直通处理，同样不探测。
+  assert.equal(
+    (await resolve({ url: 'https://release-assets.githubusercontent.com/github-production-release-asset/1/2?x=1' })).url,
+    'https://p.example/https://release-assets.githubusercontent.com/github-production-release-asset/1/2?x=1',
+  );
+  assert.equal(calls.length, 0);
+});
+
+test('签名资产 URL 无缓存时只试配置里的第一个前缀', async () => {
+  const { resolve, calls } = loadResolver({
+    config: { prefixes: ['https://p1.example', 'https://p2.example'] },
+    storage: {},
+    fetchImpl: async () => ({ status: 206, headers: {}, body: '', truncated: false }),
+  });
+
+  assert.equal((await resolve({ url: SIGNED_ASSET })).url, 'https://p1.example/' + SIGNED_ASSET);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, 'https://p1.example/' + SIGNED_ASSET);
+});
+
+test('签名资产 URL 探测网络错误时直连但不记 assetBlocked', async () => {
+  const { resolve, calls, store } = loadResolver({
+    config: { prefixes: ['https://p.example'] },
+    storage: withCache('https://p.example', ['https://p.example']),
+    fetchImpl: async () => {
+      throw new Error('fetch failed');
+    },
+  });
+
+  assert.equal((await resolve({ url: SIGNED_ASSET })).url, SIGNED_ASSET);
+  assert.equal(calls.length, 1);
+  assert.equal(JSON.parse(store.get('prefixes:v1')).assetBlocked, undefined);
 });

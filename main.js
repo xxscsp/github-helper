@@ -17,6 +17,8 @@ var PROBE_CONCURRENCY = 3;
 // Releases 响应包含全部资产元数据，单页 50 条在慢网络下会超过 flux.fetch 的 10 秒上限。
 var RELEASES_API_PER_PAGE = 10;
 var PREFIX_STORE_KEY = 'prefixes:v1';
+var CONFIG_STORE_KEY = 'cfg:v1';
+var DEFAULT_PREFIX = 'https://v4.gh-proxy.org';
 var RELEASE_CACHE_MS = 5 * 60 * 1000;
 var RELEASE_CACHE_MAX = 5;
 var TAG_RELEASE_CACHE_MAX = 50;
@@ -39,8 +41,10 @@ var prefixState = {
   error: null,
 };
 
-var prefixSignature = '';
+var configState = null;
+var configPromise = null;
 var probePromise = null;
+var probeQueued = false;
 var prefixLoaded = false;
 var prefixLoadPromise = null;
 var releaseCache = [];
@@ -55,10 +59,22 @@ function errorText(err) {
   return String(err);
 }
 
-function toBool(value, fallback) {
-  if (value === true || value === 'true' || value === 1 || value === '1') return true;
-  if (value === false || value === 'false' || value === 0 || value === '0') return false;
-  return fallback;
+var PROBE_ERROR_PREFIX = /^\s*(?:插件运行时错误|fetch 失败|plugin runtime error)\s*[:：]\s*/i;
+var PROBE_ERROR_URL = /\s*(?:for url\s*\([^)]*\)|https?:\/\/\S+)/gi;
+
+// 引擎原文带前缀和 URL，设置页只放短语；完整原文仍进日志。
+function probeFailureText(err) {
+  var text = errorText(err);
+  while (PROBE_ERROR_PREFIX.test(text)) text = text.replace(PROBE_ERROR_PREFIX, '');
+  text = text.replace(PROBE_ERROR_URL, '').trim();
+  var http = text.match(/^HTTP\s+(\d{3})$/i);
+  if (http) return 'HTTP ' + http[1];
+  if (/超时|timeout|timed out/i.test(text)) return '超时 5 秒';
+  if (/error sending request|fetch failed|failed to fetch|network|connect|ECONN|ENOTFOUND|DNS|socket|TLS/i.test(text)) {
+    return '连接失败';
+  }
+  if (!text) return '连接失败';
+  return text.length > 60 ? text.slice(0, 59) + '…' : text;
 }
 
 function clampInt(value, min, max, fallback) {
@@ -77,7 +93,6 @@ function isHttpPrefix(value) {
   return typeof value === 'string' && /^https?:\/\/[^\s\/?#]+/i.test(value) && !/\s/.test(value);
 }
 
-// 每次请求前重新读取，flux.settings 在 main 里是活对象，不能在闭包里缓存。
 function normalizeSort(value) {
   return value === 'stars' || value === 'updated' || value === 'forks' ? value : 'best';
 }
@@ -90,47 +105,153 @@ function normalizeOrder(value) {
   return value === 'asc' ? 'asc' : 'desc';
 }
 
-function readSettings() {
-  var settings = flux.settings || {};
+// 配置只存在 flux.storage 的 cfg:v1；旧安装的设置项只用于迁移。
+function normalizeProbeUrl(value) {
+  var text = String(value === null || value === undefined ? '' : value).trim();
+  return isHttpPrefix(text) && text.length <= 512 ? text : '';
+}
+
+function defaultConfig() {
   return {
-    token: typeof settings.token === 'string' ? settings.token.trim() : '',
-    sort: normalizeSort(settings.sort),
-    perPage: normalizePerPage(settings.perPage),
-    prefixesRaw: typeof settings.prefixes === 'string' ? settings.prefixes : '',
-    probeEnabled: toBool(settings.probeEnabled, true),
-    probeUrl: isHttpPrefix(String(settings.probeUrl || '').trim())
-      ? String(settings.probeUrl).trim()
-      : DEFAULT_PROBE_URL,
-    verbose: toBool(settings.verbose, false),
+    prefixes: [DEFAULT_PREFIX],
+    probeUrl: DEFAULT_PROBE_URL,
+    perPage: DEFAULT_PER_PAGE,
+    sort: 'best',
   };
 }
 
-function apiHeaders(settings) {
-  var headers = {
+function normalizeConfig(value) {
+  var config = defaultConfig();
+  if (!value || typeof value !== 'object') return config;
+  if (Array.isArray(value.prefixes)) {
+    var seen = {};
+    var prefixes = [];
+    for (var i = 0; i < value.prefixes.length; i += 1) {
+      var raw = String(value.prefixes[i] === null || value.prefixes[i] === undefined ? '' : value.prefixes[i]).trim();
+      var candidate = raw.replace(/\/+$/, '');
+      if (!candidate || candidate.length > 512 || !isHttpPrefix(candidate)) continue;
+      var lower = candidate.toLowerCase();
+      if (seen[lower]) continue;
+      seen[lower] = true;
+      prefixes.push(candidate);
+    }
+    config.prefixes = prefixes;
+  }
+  var probeUrl = normalizeProbeUrl(value.probeUrl);
+  if (probeUrl) config.probeUrl = probeUrl;
+  config.perPage = normalizePerPage(value.perPage);
+  config.sort = normalizeSort(value.sort);
+  return config;
+}
+
+// 升级迁移：flux.settings 里旧的 prefixes/probeUrl/perPage/sort 优先于默认值。
+function legacyConfig() {
+  var settings = flux.settings || {};
+  var config = defaultConfig();
+  if (Object.prototype.hasOwnProperty.call(settings, 'prefixes')) {
+    var parsed = parsePrefixes(settings.prefixes);
+    config.prefixes = parsed.prefixes;
+    if (parsed.invalid.length) prefixState.invalid = parsed.invalid;
+  }
+  var probeUrl = normalizeProbeUrl(settings.probeUrl);
+  if (probeUrl) config.probeUrl = probeUrl;
+  config.perPage = normalizePerPage(settings.perPage);
+  config.sort = normalizeSort(settings.sort);
+  return config;
+}
+
+function readSettings() {
+  if (!configState) configState = legacyConfig();
+  return {
+    prefixes: configState.prefixes.slice(),
+    sort: configState.sort,
+    perPage: configState.perPage,
+    probeUrl: configState.probeUrl,
+  };
+}
+
+function loadConfig() {
+  if (configPromise) return configPromise;
+  configPromise = (async function () {
+    var stored = null;
+    try {
+      if (flux.storage && typeof flux.storage.get === 'function') {
+        var raw = await flux.storage.get(CONFIG_STORE_KEY);
+        if (typeof raw === 'string' && raw) {
+          var parsed = parseJson(raw);
+          if (!parsed.failed && parsed.value && typeof parsed.value === 'object') stored = parsed.value;
+        } else if (raw && typeof raw === 'object') {
+          stored = raw;
+        }
+      }
+    } catch (err) {
+      stored = null;
+    }
+    if (stored) {
+      configState = normalizeConfig(stored);
+      return configState;
+    }
+    configState = legacyConfig();
+    try {
+      if (flux.storage && typeof flux.storage.set === 'function') {
+        await flux.storage.set(CONFIG_STORE_KEY, JSON.stringify(configState));
+      }
+    } catch (err) {
+      // 写回失败不影响本次会话使用迁移结果。
+    }
+    return configState;
+  })();
+  return configPromise;
+}
+
+// 所有配置写入都走这里；reprobe 为 true 时保存后重新测速。
+function saveConfig(patch, reprobe) {
+  var next = {};
+  var key;
+  for (key in configState) {
+    if (Object.prototype.hasOwnProperty.call(configState, key)) next[key] = configState[key];
+  }
+  for (key in patch) {
+    if (Object.prototype.hasOwnProperty.call(patch, key)) next[key] = patch[key];
+  }
+  configState = normalizeConfig(next);
+  prefixState.prefixes = configState.prefixes.slice();
+  var writing = Promise.resolve();
+  try {
+    if (flux.storage && typeof flux.storage.set === 'function') {
+      writing = Promise.resolve(flux.storage.set(CONFIG_STORE_KEY, JSON.stringify(configState)));
+    }
+  } catch (err) {
+    logConfigFailure(err);
+  }
+  notifyViews();
+  if (reprobe) requestProbe();
+  return writing.then(
+    function () {},
+    function (err) {
+      logConfigFailure(err);
+    },
+  );
+}
+
+function logConfigFailure(err) {
+  try {
+    flux.logger.warn('保存设置失败：' + errorText(err));
+  } catch (ignored) {
+    // 日志不可用。
+  }
+}
+
+function apiHeaders() {
+  return {
     accept: 'application/vnd.github+json',
     'x-github-api-version': '2022-11-28',
     'user-agent': USER_AGENT,
   };
-  // token 只进请求头，绝不写进日志或状态文案。
-  if (settings.token) headers.authorization = 'Bearer ' + settings.token;
-  return headers;
 }
 
-function logResponse(settings, label, res) {
-  if (!settings.verbose) return;
-  var remaining = res && res.headers ? res.headers['x-ratelimit-remaining'] : undefined;
-  var suffix = typeof remaining === 'string' && remaining ? '，剩余配额 ' + remaining : '';
-  flux.logger.info(label + ': HTTP ' + (res ? res.status : '?') + suffix);
-}
-
-function logDebug(settings, text) {
-  if (!settings.verbose) return;
-  try {
-    flux.logger.info(text);
-  } catch (err) {
-    // 日志不可用不影响主流程。
-  }
-}
+// verbose 设置已移除，调试日志固定关闭。
+function logDebug(settings, text) {}
 
 function parseJson(text) {
   try {
@@ -183,7 +304,7 @@ function quotaMessage(headers) {
   var localTime = formatLocalTime(resetAt);
   var text = 'GitHub API 配额已耗尽（未登录搜索每分钟 10 次）';
   if (localTime) text += '，约 ' + localTime + ' 后恢复';
-  return text + '；可在插件设置里填写只读 token 提高配额。';
+  return text + '。';
 }
 
 // 前缀解析：空行 / # 注释忽略；非 http(s)、带空白或超过 512 字符的行计入 invalid。
@@ -211,10 +332,6 @@ function parsePrefixes(raw) {
 // 拼接：前缀去掉尾部 /，再拼原始完整 URL（不做 URL-encode）。
 function joinPrefix(prefix, url) {
   return String(prefix).replace(/\/+$/, '') + '/' + String(url);
-}
-
-function signatureOf(settings) {
-  return [settings.prefixesRaw, settings.probeUrl, settings.probeEnabled ? '1' : '0'].join('\n');
 }
 
 function probeOne(prefix, probeUrl) {
@@ -254,11 +371,11 @@ function probeOne(prefix, probeUrl) {
           else finish({ ok: false, status: status, reason: 'HTTP ' + (status || '?'), ms: Date.now() - startedAt });
         },
         function (err) {
-          finish({ ok: false, reason: errorText(err), ms: Date.now() - startedAt });
+          finish({ ok: false, reason: probeFailureText(err), ms: Date.now() - startedAt });
         },
       );
     } catch (err) {
-      finish({ ok: false, reason: errorText(err), ms: Date.now() - startedAt });
+      finish({ ok: false, reason: probeFailureText(err), ms: Date.now() - startedAt });
     }
   });
 }
@@ -391,7 +508,6 @@ async function savePrefixState() {
     reasons: prefixState.reasons,
     details: prefixState.details,
     invalid: prefixState.invalid,
-    signature: prefixSignature,
   };
   await flux.storage.set(PREFIX_STORE_KEY, JSON.stringify(payload));
 }
@@ -411,7 +527,6 @@ async function loadPrefixState() {
     prefixState.details = value.details && typeof value.details === 'object' ? value.details : {};
     prefixState.invalid = Array.isArray(value.invalid) ? value.invalid : [];
     prefixState.checkedAt = Number(value.checkedAt) || 0;
-    prefixSignature = typeof value.signature === 'string' ? value.signature : '';
   } finally {
     prefixLoaded = true;
   }
@@ -429,40 +544,47 @@ function loadPrefixStateOnce() {
   return prefixLoadPromise;
 }
 
-async function runProbe() {
-  if (probePromise) {
-    logDebug(readSettings(), '[probe] in-flight, user request queued');
-    return probePromise;
+// 可用项按耗时升序，失败项排最后且保持原相对顺序。
+function sortPrefixesBySpeed(prefixes, details) {
+  var entries = [];
+  for (var i = 0; i < prefixes.length; i += 1) {
+    entries.push({ prefix: prefixes[i], index: i, detail: details[prefixes[i]] || null });
   }
-
-  var startedAt = Date.now();
-  var settings = readSettings();
-  var parsed = parsePrefixes(settings.prefixesRaw);
-  if (parsed.invalid.length) {
-    var ignored = [];
-    for (var n = 0; n < parsed.invalid.length; n += 1) {
-      ignored.push(parsed.invalid[n].line + ' — ' + parsed.invalid[n].reason);
+  entries.sort(function (a, b) {
+    var left = a.detail || {};
+    var right = b.detail || {};
+    var leftOk = !!left.ok;
+    var rightOk = !!right.ok;
+    if (leftOk !== rightOk) return leftOk ? -1 : 1;
+    if (leftOk) {
+      var diff = (Number(left.ms) || 0) - (Number(right.ms) || 0);
+      if (diff) return diff;
     }
-    logDebug(settings, '[prefix] ignored ' + parsed.invalid.length + ' line(s): ' + ignored.join('; '));
-  }
-  logDebug(settings, '[probe] start prefixes=' + parsed.prefixes.length);
-  prefixSignature = signatureOf(settings);
-  prefixState.prefixes = parsed.prefixes;
-  prefixState.invalid = parsed.invalid;
+    return a.index - b.index;
+  });
+  var out = [];
+  for (var j = 0; j < entries.length; j += 1) out.push(entries[j].prefix);
+  return out;
+}
+
+function probeSignature(settings) {
+  return settings.prefixes.join('\n') + '\n' + settings.probeUrl;
+}
+
+async function runProbe() {
+  if (probePromise) return probePromise;
+
+  var settings = readSettings();
+  var prefixes = settings.prefixes.slice();
+  var probedSignature = probeSignature(settings);
+  prefixState.prefixes = prefixes;
   prefixState.details = {};
   prefixState.probing = true;
   prefixState.error = null;
 
   probePromise = (async function () {
     try {
-      if (!settings.probeEnabled) {
-        prefixState.order = parsed.prefixes.slice();
-        prefixState.best = parsed.prefixes.length ? parsed.prefixes[0] : null;
-        prefixState.failed = [];
-        prefixState.reasons = {};
-        prefixState.details = {};
-        prefixState.checkedAt = Date.now();
-      } else if (!parsed.prefixes.length) {
+      if (!prefixes.length) {
         prefixState.order = [];
         prefixState.best = null;
         prefixState.failed = [];
@@ -470,51 +592,69 @@ async function runProbe() {
         prefixState.details = {};
         prefixState.checkedAt = Date.now();
       } else {
-        var result = await probePrefixes(parsed.prefixes, settings.probeUrl);
-        prefixState.order = result.order;
-        prefixState.best = result.best;
-        prefixState.failed = result.failed;
-        prefixState.reasons = result.reasons;
+        var result = await probePrefixes(prefixes, settings.probeUrl);
+        // 测速期间配置被改过（加删前缀/改探测地址）：丢弃这次结果，交给排队的重测。
+        if (probeSignature(readSettings()) !== probedSignature) return;
+        var sorted = sortPrefixesBySpeed(prefixes, result.details);
         prefixState.details = result.details;
-        prefixState.checkedAt = Date.now();
-        if (settings.verbose) {
-          var lines = [];
-          for (var i = 0; i < result.order.length; i += 1) lines.push('可用 ' + result.order[i]);
-          for (var j = 0; j < result.failed.length; j += 1) {
-            lines.push('不可用 ' + result.failed[j] + '（' + (result.reasons[result.failed[j]] || '不可用') + '）');
-          }
-          flux.logger.info('前缀探测完成：best=' + (result.best || '直连') + '；' + lines.join('；'));
+        // 下载按前缀顺序套用；测速后把新顺序同时写回配置与 prefixes:v1 缓存。
+        await saveConfig({ prefixes: sorted });
+        prefixState.prefixes = sorted;
+        var order = [];
+        var failed = [];
+        for (var i = 0; i < sorted.length; i += 1) {
+          var detail = result.details[sorted[i]];
+          if (detail && detail.ok) order.push(sorted[i]);
+          else failed.push(sorted[i]);
         }
+        prefixState.order = order;
+        prefixState.best = order.length ? order[0] : null;
+        prefixState.failed = failed;
+        prefixState.reasons = result.reasons;
+        prefixState.checkedAt = Date.now();
       }
       await savePrefixState();
     } catch (err) {
       prefixState.error = '前缀探测失败：' + errorText(err);
-      if (settings.verbose) flux.logger.warn(prefixState.error);
+      try {
+        flux.logger.warn(prefixState.error);
+      } catch (ignored) {
+        // 日志不可用。
+      }
     } finally {
-      logDebug(settings, '[probe] total ' + (Date.now() - startedAt) + 'ms prefixes=' + parsed.prefixes.length);
       prefixState.probing = false;
       probePromise = null;
       notifyViews();
+      if (probeQueued) {
+        probeQueued = false;
+        requestProbe();
+      }
     }
   })();
 
   return probePromise;
 }
 
-// 设置页是唯一会自动探测的入口：缓存为空，或保存后的签名与缓存不一致。
-function probeSettingsIfNeeded(ctx) {
+function requestProbe() {
+  if (prefixState.probing) {
+    probeQueued = true;
+    return;
+  }
+  prefixState.probing = true;
+  prefixState.error = null;
+  notifyViews();
+  deferWork(function () {
+    return runProbe();
+  }, notifyViews);
+}
+
+// 打开设置页总是测速：先读取配置与上次缓存，再按当前配置探测。
+function startSettingsSession(ctx) {
   var run = function () {
-    loadPrefixStateOnce()
+    return loadConfig()
+      .then(loadPrefixStateOnce)
       .then(function () {
-        var settings = readSettings();
-        var changed = signatureOf(settings) !== prefixSignature;
-        var empty = !prefixState.checkedAt;
-        logDebug(
-          settings,
-          '[probe] settings-open changed=' + (changed ? '1' : '0') + ' empty=' + (empty ? '1' : '0'),
-        );
-        if (changed || empty) return runProbe();
-        return null;
+        return runProbe();
       })
       .then(
         function () {
@@ -522,7 +662,7 @@ function probeSettingsIfNeeded(ctx) {
         },
         function (err) {
           try {
-            flux.logger.warn('前缀设置页探测失败：' + errorText(err));
+            flux.logger.warn('前缀测速失败：' + errorText(err));
           } catch (ignored) {
             // 日志不可用。
           }
@@ -538,7 +678,8 @@ function probeSettingsIfNeeded(ctx) {
 }
 
 function bootstrap() {
-  // 启动只加载缓存；探测只由设置页、立即探测按钮或设置签名变化触发。
+  // 启动只加载配置与缓存，不探测；测速只由设置页或「测速」按钮触发。
+  loadConfig();
   loadPrefixStateOnce();
 }
 
@@ -852,7 +993,7 @@ async function apiFetchOnce(settings, url, label) {
   var t0 = Date.now();
   var res;
   try {
-    res = await flux.fetch({ url: url, headers: apiHeaders(settings) });
+    res = await flux.fetch({ url: url, headers: apiHeaders() });
   } catch (err) {
     var failedAt = Date.now();
     logDebug(
@@ -881,7 +1022,6 @@ async function apiFetchOnce(settings, url, label) {
       body.length,
   );
   logDebug(settings, '[api] GET ' + url + ' ' + (t2 - t0) + 'ms HTTP ' + (res ? res.status : '?'));
-  logResponse(settings, label, res);
   if (status === 403 || status === 429) {
     return { ok: false, status: status, message: quotaMessage(res.headers) };
   }
@@ -1041,7 +1181,7 @@ function runSearch(state, reset, targetPage) {
   }
 
   var settings = readSettings();
-  var sort = normalizeSort(state.sort || settings.sort);
+  var sort = normalizeSort(state.sort);
   state.sort = sort;
   var apiSort = sort;
   var order = normalizeOrder(state.order);
@@ -1637,42 +1777,74 @@ function searchPageSequence(current, totalPages) {
   return out;
 }
 
+function perPageOptions(state) {
+  var values = [10, 20, 30, 50];
+  var current = normalizePerPage(state.perPage);
+  if (values.indexOf(current) === -1) values.push(current);
+  values.sort(function (a, b) {
+    return a - b;
+  });
+  var options = [];
+  for (var i = 0; i < values.length; i += 1) {
+    options.push({ value: String(values[i]), label: '每页 ' + values[i] + ' 条' });
+  }
+  return options;
+}
+
 function searchPager(state) {
   var totalPages = searchPageCount(state);
-  if (totalPages < 2) return null;
-  var current = Math.min(Math.max(Number(state.page) || 1, 1), totalPages);
-  var sequence = searchPageSequence(current, totalPages);
-  var nodes = [
-    h('button', {
-      key: 'pagePrev',
-      text: '‹',
-      variant: 'ghost',
-      disabled: state.loading || current <= 1,
-    }),
-  ];
-  for (var i = 0; i < sequence.length; i += 1) {
-    var item = sequence[i];
-    if (item === '…') {
-      nodes.push(h('text', { key: 'pageGap-' + i, text: '…', tone: 'muted' }));
-      continue;
+  var current = Math.min(Math.max(Number(state.page) || 1, 1), Math.max(totalPages, 1));
+  var nodes = [];
+  if (totalPages < 2) {
+    nodes.push(
+      h('text', {
+        key: 'pageTotal',
+        text: '共 ' + (Number(state.total) || 0) + ' 个仓库',
+        tone: 'muted',
+        size: 'xs',
+      }),
+    );
+  } else {
+    var sequence = searchPageSequence(current, totalPages);
+    nodes.push(
+      h('button', {
+        key: 'pagePrev',
+        text: '‹',
+        variant: 'ghost',
+        disabled: state.loading || current <= 1,
+      }),
+    );
+    for (var i = 0; i < sequence.length; i += 1) {
+      var item = sequence[i];
+      if (item === '…') {
+        nodes.push(h('text', { key: 'pageGap-' + i, text: '…', tone: 'muted' }));
+        continue;
+      }
+      nodes.push(
+        h('button', {
+          key: 'page-' + item,
+          text: String(item),
+          variant: item === current ? 'primary' : 'ghost',
+          disabled: state.loading || item === current,
+        }),
+      );
     }
     nodes.push(
       h('button', {
-        key: 'page-' + item,
-        text: String(item),
-        variant: item === current ? 'primary' : 'ghost',
-        disabled: state.loading || item === current,
+        key: 'pageNext',
+        text: '›',
+        variant: 'ghost',
+        disabled: state.loading || current >= totalPages,
       }),
+      h('text', { key: 'pageLabel', text: '第 ' + current + ' / ' + totalPages + ' 页', tone: 'muted', size: 'xs' }),
     );
   }
   nodes.push(
-    h('button', {
-      key: 'pageNext',
-      text: '›',
-      variant: 'ghost',
-      disabled: state.loading || current >= totalPages,
+    h('select', {
+      key: 'perPage',
+      value: String(normalizePerPage(state.perPage)),
+      options: perPageOptions(state),
     }),
-    h('text', { key: 'pageLabel', text: '第 ' + current + ' / ' + totalPages + ' 页', tone: 'muted', size: 'xs' }),
   );
   return h(
     'stack',
@@ -1890,124 +2062,148 @@ function buildTree(state) {
       );
     }
   } else {
-    var results = [resultControls(state), resultsTable(state)];
-    var pager = searchPager(state);
-    if (pager) results.push(pager);
-    body.push(h('card', { key: 'resultsCard', padding: 'md' }, results));
+    body.push(
+      h('card', { key: 'resultsCard', padding: 'md' }, resultControls(state), resultsTable(state), searchPager(state)),
+    );
   }
 
   children.push(h('stack', { key: 'body', gap: 'md' }, body));
   return h('stack', { gap: 'lg', padding: 'md', grow: true }, children);
 }
 
-function buildPrefixStatusTree() {
+function allPrefixesProbed(prefixes) {
+  for (var i = 0; i < prefixes.length; i += 1) {
+    if (!prefixState.details || !prefixState.details[prefixes[i]]) return false;
+  }
+  return true;
+}
+
+function settingsSpeedText(prefix) {
+  if (prefixState.probing) return '…';
+  var item = prefixState.details ? prefixState.details[prefix] : null;
+  if (!item) return '未测速';
+  if (item.ok) return (Number(item.ms) || 0) + ' ms';
+  return item.reason || '不可用';
+}
+
+function settingsSpeedTone(prefix) {
+  if (prefixState.probing) return 'muted';
+  var item = prefixState.details ? prefixState.details[prefix] : null;
+  if (!item) return 'muted';
+  return item.ok ? 'muted' : 'warning';
+}
+
+function buildSettingsTree(state) {
+  var viewState = state || {};
   var settings = readSettings();
-  var parsed = parsePrefixes(settings.prefixesRaw);
-  var children = [
-    h('heading', { text: '下载前缀状态', level: 1 }),
-    h('text', {
-      key: 'config',
-      text:
-        (settings.probeEnabled ? '探测：打开本页或点「立即探测」时执行' : '探测：关闭') +
-        '；探测地址：' +
-        settings.probeUrl +
-        '；前缀列表：' +
-        parsed.prefixes.length +
-        ' 个',
-      tone: 'muted',
-      size: 'xs',
-    }),
+  var prefixes = settings.prefixes;
+  var children = [h('heading', { text: '设置', level: 1 })];
+
+  children.push(
     h(
       'stack',
-      { key: 'probeRow', direction: 'row', gap: 'sm', align: 'center' },
-      h('button', {
-        key: 'probeNow',
-        text: '立即探测',
-        variant: 'primary',
-        disabled: prefixState.probing,
+      { key: 'probeUrlRow', direction: 'row', gap: 'sm', align: 'center' },
+      h('text', { key: 'probeUrlLabel', text: '探测地址', tone: 'muted', size: 'xs' }),
+      h('input', {
+        key: 'probeUrl',
+        value: settings.probeUrl,
+        placeholder: DEFAULT_PROBE_URL,
       }),
     ),
-  ];
+  );
+  if (viewState.probeUrlError) {
+    children.push(h('text', { key: 'probeUrlError', text: viewState.probeUrlError, tone: 'danger', size: 'xs' }));
+  }
 
-  if (!parsed.prefixes.length) {
+  children.push(
+    h(
+      'stack',
+      { key: 'speedRow', direction: 'row', gap: 'sm', align: 'center' },
+      h('button', {
+        key: 'speedTest',
+        text: '测速',
+        variant: 'outline',
+        disabled: prefixState.probing,
+      }),
+      h('text', {
+        key: 'speedHint',
+        text: prefixes.length + ' 个前缀 · 超时 5 秒' + (prefixState.probing ? ' · 测速中…' : ''),
+        tone: 'muted',
+        size: 'xs',
+      }),
+    ),
+  );
+
+  if (!prefixes.length) {
     children.push(
       h('text', {
         key: 'empty',
-        text: '前缀列表已清空，当前直连 GitHub。要加速就一行一个补上前缀，例如 https://v4.gh-proxy.org。',
+        text: '未配置前缀，当前直连 GitHub。',
         tone: 'muted',
         size: 'xs',
       }),
     );
-  } else if (!settings.probeEnabled) {
-    children.push(
-      h('text', { key: 'disabled', text: '前缀探测已关闭，按列表顺序直接使用。', tone: 'muted', size: 'xs' }),
-    );
-  } else if (prefixState.probing) {
-    children.push(
-      h('text', {
-        key: 'probing',
-        text: '正在探测 ' + parsed.prefixes.length + ' 个前缀…',
-        tone: 'muted',
-        size: 'xs',
-      }),
-    );
-  } else if (!prefixState.checkedAt) {
-    children.push(h('text', { key: 'pending', text: '尚未探测，正在准备…', tone: 'muted', size: 'xs' }));
+  } else {
+    var rows = [];
+    for (var i = 0; i < prefixes.length; i += 1) {
+      var prefix = prefixes[i];
+      rows.push(
+        h(
+          'stack',
+          { key: 'prefixRow-' + i, direction: 'row', gap: 'sm', align: 'center' },
+          h('text', { key: 'prefixIndex-' + i, text: String(i + 1), tone: 'muted', size: 'xs' }),
+          h('text', { key: 'prefixUrl-' + i, text: prefix }),
+          h('text', {
+            key: 'prefixSpeed-' + i,
+            text: settingsSpeedText(prefix),
+            tone: settingsSpeedTone(prefix),
+            size: 'xs',
+          }),
+          h('button', {
+            key: 'rm:' + i,
+            text: '✕',
+            variant: 'ghost',
+          }),
+        ),
+      );
+    }
+    children.push(h('stack', { key: 'prefixList', gap: 'xs' }, rows));
   }
 
-  if (prefixState.best) {
-    children.push(h('text', { key: 'best', text: '当前最佳：' + prefixState.best }));
-    children.push(h('text', { key: 'order', text: '可用顺序：' + prefixState.order.join('  →  ') }));
-  } else if (prefixState.checkedAt && parsed.prefixes.length && settings.probeEnabled) {
+  children.push(
+    h(
+      'stack',
+      { key: 'addRow', direction: 'row', gap: 'sm', align: 'center' },
+      h('input', {
+        key: 'prefixInput',
+        value: viewState.prefixInput || '',
+        placeholder: 'https://gh-proxy.org',
+      }),
+      h('button', { key: 'addPrefix', text: '添加', variant: 'primary' }),
+    ),
+  );
+  if (viewState.prefixError) {
+    children.push(h('text', { key: 'prefixError', text: viewState.prefixError, tone: 'danger', size: 'xs' }));
+  }
+
+  if (prefixes.length && prefixState.checkedAt && !prefixState.probing && !prefixState.best && allPrefixesProbed(prefixes)) {
     children.push(
-      h('callout', { key: 'allFailed', text: '全部前缀不可用，已直连 GitHub。', tone: 'warning', title: '探测结果' }),
-    );
-  }
-  if (prefixState.failed.length) {
-    var failed = [];
-    for (var i = 0; i < prefixState.failed.length; i += 1) {
-      var prefix = prefixState.failed[i];
-      failed.push(prefix + '（' + (prefixState.reasons[prefix] || '不可用') + '）');
-    }
-    children.push(h('text', { key: 'failed', text: '不可用：' + failed.join('；'), tone: 'warning' }));
-  }
-  if (prefixState.checkedAt && parsed.prefixes.length && prefixState.details) {
-    var detailLines = [];
-    for (var d = 0; d < parsed.prefixes.length; d += 1) {
-      var item = prefixState.details[parsed.prefixes[d]];
-      if (!item) continue;
-      detailLines.push(
-        parsed.prefixes[d] +
-          ' — ' +
-          (item.ok ? 'ok' : '失败：' + (item.reason || '不可用')) +
-          '（' +
-          (Number(item.ms) || 0) +
-          ' ms）',
-      );
-    }
-    if (detailLines.length) {
-      children.push(
-        h('text', { key: 'probeDetails', text: '探测明细：' + detailLines.join('；'), tone: 'muted', size: 'xs' }),
-      );
-    }
-  }
-  if (prefixState.checkedAt) {
-    children.push(
-      h('text', {
-        key: 'checkedAt',
-        text: '最近探测：' + formatLocalTime(prefixState.checkedAt / 1000),
-        tone: 'muted',
-        size: 'xs',
+      h('callout', {
+        key: 'allFailed',
+        text: '全部前缀不可用，已直连 GitHub。',
+        tone: 'warning',
+        title: '测速结果',
       }),
     );
   }
+  // 页面不铺引擎原文：整轮探测异常只留一句行内提示，详情进日志。
   if (prefixState.error) {
-    children.push(h('callout', { key: 'probeError', text: prefixState.error, tone: 'danger', title: '探测失败' }));
+    children.push(h('text', { key: 'probeError', text: '测速未完成，请重试。', tone: 'warning', size: 'xs' }));
   }
-  if (parsed.invalid.length) {
+  if (prefixState.invalid.length) {
     var lines = [];
-    for (var j = 0; j < parsed.invalid.length; j += 1) {
-      lines.push(parsed.invalid[j].line + ' — ' + parsed.invalid[j].reason);
+    for (var j = 0; j < prefixState.invalid.length; j += 1) {
+      lines.push(prefixState.invalid[j].line + ' — ' + prefixState.invalid[j].reason);
     }
     children.push(
       h('callout', {
@@ -2015,6 +2211,16 @@ function buildPrefixStatusTree() {
         text: '下列行已被忽略：' + lines.join('；'),
         tone: 'warning',
         title: '无效前缀',
+      }),
+    );
+  }
+  if (prefixState.checkedAt) {
+    children.push(
+      h('text', {
+        key: 'checkedAt',
+        text: '最近测速：' + formatLocalTime(prefixState.checkedAt / 1000) + '（最快的排在最上面）',
+        tone: 'muted',
+        size: 'xs',
       }),
     );
   }
@@ -2098,6 +2304,100 @@ function eventKey(ev) {
   return node.slice(node.lastIndexOf('/') + 1);
 }
 
+function eventInputValue(ev) {
+  if (!ev) return '';
+  if (typeof ev.value === 'string') return ev.value;
+  return String(ev.value === null || ev.value === undefined ? '' : ev.value);
+}
+
+function normalizePrefixEntry(raw) {
+  var text = String(raw === null || raw === undefined ? '' : raw).trim();
+  var value = text.replace(/\/+$/, '');
+  if (!value) return { error: '请输入前缀地址。' };
+  if (value.length > 512) return { error: '前缀不能超过 512 字符。' };
+  if (!isHttpPrefix(value)) return { error: '不是 http(s) 地址。' };
+  return { value: value };
+}
+
+function addPrefixFromSettings(state) {
+  var parsed = normalizePrefixEntry(state.prefixInput);
+  if (parsed.error) {
+    state.prefixError = parsed.error;
+    notifyViews();
+    return;
+  }
+  var prefixes = readSettings().prefixes;
+  var lower = parsed.value.toLowerCase();
+  for (var i = 0; i < prefixes.length; i += 1) {
+    if (prefixes[i].toLowerCase() === lower) {
+      state.prefixError = '这个前缀已经在列表里。';
+      notifyViews();
+      return;
+    }
+  }
+  state.prefixInput = '';
+  state.prefixError = '';
+  // 添加只落盘：新行显示「未测速」，由用户点「测速」触发探测。
+  saveConfig({ prefixes: prefixes.concat(parsed.value) });
+}
+
+function removePrefixFromSettings(state, index) {
+  var prefixes = readSettings().prefixes;
+  if (!(index >= 0) || index >= prefixes.length) return;
+  var next = prefixes.slice();
+  next.splice(index, 1);
+  state.prefixError = '';
+  saveConfig({ prefixes: next }, true);
+}
+
+function handleSettingsEvent(state, ev) {
+  try {
+    if (!ev || typeof ev.node !== 'string') return state;
+    var key = eventKey(ev);
+
+    if (key === 'speedTest' && ev.type === 'press') {
+      requestProbe();
+      return state;
+    }
+    if (key === 'probeUrl' && ev.type === 'change') {
+      var probeUrl = normalizeProbeUrl(eventInputValue(ev));
+      if (!probeUrl) {
+        state.probeUrlError = '探测地址必须是 http(s) 链接。';
+        notifyViews();
+        return state;
+      }
+      state.probeUrlError = '';
+      saveConfig({ probeUrl: probeUrl }, true);
+      return state;
+    }
+    if (key === 'prefixInput' && ev.type === 'change') {
+      state.prefixInput = eventInputValue(ev);
+      return state;
+    }
+    if (key === 'prefixInput' && ev.type === 'submit') {
+      state.prefixInput = eventInputValue(ev);
+      addPrefixFromSettings(state);
+      return state;
+    }
+    if (key === 'addPrefix' && ev.type === 'press') {
+      addPrefixFromSettings(state);
+      return state;
+    }
+    if (ev.type === 'press' && /^rm:\d+$/.test(key)) {
+      removePrefixFromSettings(state, Number(key.slice('rm:'.length)));
+      return state;
+    }
+  } catch (err) {
+    state.prefixError = '操作失败：' + errorText(err);
+    try {
+      notifyViews();
+    } catch (ignored) {
+      // 视图可能已关闭。
+    }
+  }
+  return state;
+}
+
 // 表格行单击与「检索仓库」按钮共用：切到仓库地址页并读取该仓库。
 function openResultRepo(state, repo) {
   state.repoInput = 'https://github.com/' + repo.fullName;
@@ -2166,6 +2466,17 @@ function handleEvent(state, ev) {
     }
     if (key === 'pageNext' && ev.type === 'press') {
       return goToSearchPage(state, state.page + 1);
+    }
+    if (key === 'perPage' && ev.type === 'change') {
+      state.perPage = normalizePerPage(eventInputValue(ev));
+      saveConfig({ perPage: state.perPage });
+      state.page = 1;
+      if (state.keyword) {
+        runSearch(state, true);
+      } else {
+        refreshSearchViews();
+      }
+      return;
     }
     if (key.indexOf('page-') === 0 && ev.type === 'press') {
       goToSearchPage(state, Number(key.slice('page-'.length)));
@@ -2276,7 +2587,7 @@ flux.ui.view('search', {
       q: '',
       keyword: '',
       tab: 'search',
-      sort: readSettings().sort,
+      sort: 'best',
       order: 'desc',
       owner: '',
       language: '',
@@ -2316,32 +2627,24 @@ flux.ui.view('search', {
   },
 });
 
-flux.ui.view('prefix-status', {
+flux.ui.view('settings', {
   init: function (ctx) {
     if (ctx) statusContexts.push(ctx);
-    probeSettingsIfNeeded(ctx);
-    return { ctx: ctx || null };
+    startSettingsSession(ctx);
+    return { ctx: ctx || null, prefixInput: '', prefixError: '', probeUrlError: '' };
   },
 
-  render: function () {
+  render: function (state) {
     try {
-      return buildPrefixStatusTree();
+      return buildSettingsTree(state);
     } catch (err) {
-      flux.logger.error('前缀状态视图渲染失败：' + errorText(err));
+      flux.logger.error('设置视图渲染失败：' + errorText(err));
       return fallbackTree(err);
     }
   },
 
   event: function (state, ev) {
-    if (ev && eventKey(ev) === 'probeNow' && ev.type === 'press' && !prefixState.probing) {
-      prefixState.probing = true;
-      prefixState.error = null;
-      notifyViews();
-      deferWork(function () {
-        return runProbe();
-      }, notifyViews);
-    }
-    return state;
+    return handleSettingsEvent(state, ev);
   },
 
   dispose: function (state) {

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import test from 'node:test';
-import { collectText, loadPlugin, makeCtx, validateTree, waitFor } from './helpers.mjs';
+import { collectText, findAll, loadPlugin, makeCtx, validateTree, waitFor } from './helpers.mjs';
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -9,24 +9,21 @@ function ok() {
   return { status: 200, headers: {}, body: '', truncated: false };
 }
 
-function signature(prefixes, settings = {}) {
-  return [
-    prefixes,
-    settings.probeUrl || 'https://github.com/robots.txt',
-    settings.probeEnabled === false ? '0' : '1',
-  ].join('\n');
+function fullTimeout() {
+  return new Promise(() => {});
 }
 
-function cached(prefixes, settings = {}) {
-  return JSON.stringify({
-    best: 'https://p.example',
-    order: ['https://p.example'],
-    checkedAt: Date.now(),
-    signature: signature(prefixes, settings),
-  });
+async function openSettings(plugin) {
+  const view = plugin.view('settings');
+  const state = view.init(makeCtx());
+  assert.equal(typeof state.then, 'undefined', 'settings.init 不能返回 Promise');
+  validateTree(view.render(state));
+  plugin.clock.advance(0);
+  await waitFor(() => plugin.writes.some((entry) => entry.key === 'prefixes:v1'), 2000, '设置页测速写入缓存');
+  return { view, state };
 }
 
-test('前缀解析：去重、去尾斜杠、忽略注释与非法行', async () => {
+test('旧 settings 迁移到 cfg:v1：去重、去尾斜杠、保留非法行展示', async () => {
   const longLine = 'https://' + 'a'.repeat(520);
   const plugin = loadPlugin(ok, {
     prefixes: [
@@ -38,42 +35,33 @@ test('前缀解析：去重、去尾斜杠、忽略注释与非法行', async ()
       'https://p1.example',
       longLine,
     ].join('\n'),
-    probeUrl: 'https://github.com/robots.txt',
+    probeUrl: 'https://probe.example/item',
+    perPage: 50,
+    sort: 'updated',
   });
 
-  const view = plugin.view('prefix-status');
-  const state2 = view.init(makeCtx());
-  plugin.clock.advance(0);
-  await waitFor(
-    () => plugin.writes.some((entry) => entry.key === 'prefixes:v1'),
-    2000,
-    '前缀探测写入',
-  );
-  const state = plugin.probeState();
-  assert.deepEqual(state.order, ['https://p1.example', 'https://p2.example']);
-  assert.equal(state.best, 'https://p1.example');
-  assert.deepEqual(state.failed, []);
-  assert.equal(state.invalid.length, 2);
-  assert.ok(state.invalid.some((item) => item.reason.includes('http')));
-  assert.ok(state.invalid.some((item) => item.reason.includes('512')));
+  const { view, state } = await openSettings(plugin);
+  const config = plugin.configState();
+  assert.deepEqual(config.prefixes.slice().sort(), ['https://p1.example', 'https://p2.example']);
+  assert.equal(config.probeUrl, 'https://probe.example/item');
+  assert.equal(config.perPage, 50);
+  assert.equal(config.sort, 'updated');
 
-  const urls = plugin.calls.map((call) => call.url);
+  const urls = plugin.calls.map((call) => call.url).sort();
   assert.deepEqual(urls.slice(0, 2), [
-    'https://p1.example/https://github.com/robots.txt',
-    'https://p2.example/https://github.com/robots.txt',
+    'https://p1.example/https://probe.example/item',
+    'https://p2.example/https://probe.example/item',
   ]);
 
-  const tree = view.render(state2);
-  validateTree(tree);
-  const text = collectText(tree).join(' ');
-  assert.match(text, /https:\/\/p1\.example/);
+  const text = collectText(view.render(state)).join(' ');
   assert.match(text, /下列行已被忽略/);
+  assert.match(text, /ftp:\/\/bad\.example — 不是 http\(s\) URL/);
+  assert.match(text, /超过 512 字符/);
 });
 
-test('无效前缀只在设置页列出，activity 页不提示且 verbose 记录', async () => {
+test('无效前缀只在设置页列出，activity 页不提示，verbose 日志已移除', async () => {
   const plugin = loadPlugin(ok, {
     prefixes: 'https://p.example\nftp://bad.example',
-    probeEnabled: false,
     verbose: true,
   });
 
@@ -82,168 +70,147 @@ test('无效前缀只在设置页列出，activity 页不提示且 verbose 记�
   validateTree(searchTree);
   const searchText = collectText(searchTree).join(' ');
   assert.doesNotMatch(searchText, /无效前缀/);
-  assert.doesNotMatch(searchText, /行无效前缀已被忽略/);
-  assert.doesNotMatch(searchText, /下载前缀：/);
+  assert.doesNotMatch(searchText, /下列行已被忽略/);
 
-  const status = plugin.view('prefix-status');
-  const statusTree = status.render(status.init(makeCtx()));
-  validateTree(statusTree);
-  const statusText = collectText(statusTree).join(' ');
+  const { view, state } = await openSettings(plugin);
+  const statusText = collectText(view.render(state)).join(' ');
   assert.match(statusText, /下列行已被忽略：ftp:\/\/bad\.example — 不是 http\(s\) URL/);
-
-  plugin.clock.advance(0);
-  await waitFor(
-    () => plugin.logs.some(([, message]) => String(message).includes('[prefix] ignored 1 line(s)')),
-    2000,
-    '无效前缀 verbose 日志',
-  );
-  assert.ok(plugin.logs.some(([, message]) => String(message).includes('ftp://bad.example')));
+  assert.equal(plugin.logs.length, 0, '旧 verbose=true 不再产生调试日志');
 });
 
-test('前缀探测：单个前缀 5 秒超时后换下一个', async () => {
+test('测速后按耗时升序重排，失败项排最后并写回配置与缓存', async () => {
   const plugin = loadPlugin(
     async (opts) => {
       if (opts.url.startsWith('https://slow.example/')) {
-        return new Promise(() => {});
+        await delay(40);
+        throw new Error('down');
+      }
+      if (opts.url.startsWith('https://medium.example/')) {
+        await delay(25);
+        return ok();
       }
       return ok();
     },
-    { prefixes: 'https://slow.example\nhttps://fast.example', probeEnabled: true },
+    { prefixes: 'https://slow.example\nhttps://medium.example\nhttps://fast.example' },
   );
 
-  plugin.view('prefix-status').init(makeCtx());
+  const view = plugin.view('settings');
+  const state = view.init(makeCtx());
   plugin.clock.advance(0);
-  await waitFor(() => plugin.calls.length === 2, 2000, '两个前缀开始探测');
-  plugin.clock.advance(5000);
-  await waitFor(() => plugin.writes.some((entry) => entry.key === 'prefixes:v1'), 2000, '探测结束写入');
+  await waitFor(() => plugin.calls.length === 3, 2000, '三个前缀并发测速');
+  await waitFor(() => plugin.writes.some((entry) => entry.key === 'prefixes:v1'), 2000, '测速结束写入');
 
-  const state = plugin.probeState();
-  assert.equal(state.best, 'https://fast.example');
-  assert.deepEqual(state.order, ['https://fast.example']);
-  assert.deepEqual(state.failed, ['https://slow.example']);
-  assert.equal(state.reasons['https://slow.example'], '超时 5 秒');
+  const config = plugin.configState();
+  assert.deepEqual(config.prefixes, [
+    'https://fast.example',
+    'https://medium.example',
+    'https://slow.example',
+  ]);
+  const cache = plugin.probeState();
+  assert.deepEqual(cache.order, ['https://fast.example', 'https://medium.example']);
+  assert.equal(cache.best, 'https://fast.example');
+  assert.deepEqual(cache.failed, ['https://slow.example']);
+  assert.match(cache.reasons['https://slow.example'], /down/);
+
+  const text = collectText(view.render(state)).join(' ');
+  assert.match(text, /down/);
+  assert.match(text, /[0-9]+ ms/);
+  assert.match(text, /最近测速：.+/);
 });
 
-test('前缀探测并发上限 3，全部失败时直连', async () => {
+test('测速并发上限 3，全部失败时前缀顺序不变并直连', async () => {
   const prefixes = Array.from({ length: 5 }, (_, index) => 'https://p' + index + '.example');
-  const plugin = loadPlugin(async () => new Promise(() => {}), {
-    prefixes: prefixes.join('\n'),
-    probeEnabled: true,
-  });
+  const plugin = loadPlugin(async () => fullTimeout(), { prefixes: prefixes.join('\n') });
 
-  plugin.view('prefix-status').init(makeCtx());
+  const view = plugin.view('settings');
+  const state = view.init(makeCtx());
   plugin.clock.advance(0);
-  await waitFor(() => plugin.calls.length === 3, 2000, '首批 3 个并发探测');
+  await waitFor(() => plugin.calls.length === 3, 2000, '首批 3 个并发测速');
   await delay(20);
   assert.equal(plugin.calls.length, 3, '不应超过 3 个并发');
 
   plugin.clock.advance(5000);
-  await waitFor(() => plugin.calls.length === 5, 2000, '第二批探测');
+  await waitFor(() => plugin.calls.length === 5, 2000, '第二批测速');
   plugin.clock.advance(5000);
   await waitFor(() => plugin.writes.some((entry) => entry.key === 'prefixes:v1'), 2000, '全部超时写入');
 
-  const state = plugin.probeState();
-  assert.equal(state.best, null);
-  assert.deepEqual(state.order, []);
-  assert.equal(state.failed.length, 5);
+  const config = plugin.configState();
+  assert.deepEqual(config.prefixes, prefixes, '失败项保持原相对顺序');
+  const cache = plugin.probeState();
+  assert.equal(cache.best, null);
+  assert.deepEqual(cache.order, []);
+  assert.equal(cache.failed.length, 5);
 
-  const view = plugin.view('prefix-status');
-  const renderState = view.init(makeCtx());
-  const tree = view.render(renderState);
-  validateTree(tree);
-  assert.match(collectText(tree).join(' '), /全部前缀不可用/);
+  const text = collectText(view.render(state)).join(' ');
+  assert.match(text, /全部前缀不可用，已直连 GitHub/);
+  assert.match(text, /超时 5 秒/);
 
   const search = plugin.view('search');
-  const searchTree = search.render(search.init(makeCtx()));
-  validateTree(searchTree);
-  const searchText = collectText(searchTree).join(' ');
-  assert.doesNotMatch(searchText, /下载前缀/);
+  const searchText = collectText(search.render(search.init(makeCtx()))).join(' ');
   assert.doesNotMatch(searchText, /全部前缀不可用/);
 });
 
-test('关闭探测时按配置顺序直接用第一个，不发探测请求', async () => {
-  const plugin = loadPlugin(ok, {
-    prefixes: 'https://p1.example\nhttps://p2.example',
-    probeEnabled: false,
-  });
-  plugin.view('prefix-status').init(makeCtx());
-  plugin.clock.advance(0);
-  await waitFor(() => plugin.writes.some((entry) => entry.key === 'prefixes:v1'), 2000, '探测缓存写入');
-  assert.equal(plugin.calls.length, 0);
-  const state = plugin.probeState();
-  assert.equal(state.best, 'https://p1.example');
-  assert.deepEqual(state.order, ['https://p1.example', 'https://p2.example']);
-  assert.equal(state.checkedAt > 0, true);
-});
-
-test('manifest 默认预置一个 IPv4 前缀，文案说明留空即直连', () => {
-  const manifest = JSON.parse(fs.readFileSync(new URL('../manifest.json', import.meta.url), 'utf8'));
-  const setting = manifest.settings.find((item) => item.key === 'prefixes');
-  assert.ok(setting, 'settings 里有 prefixes');
-  assert.equal(setting.default, 'https://v4.gh-proxy.org', '默认只预置一个 IPv4 前缀');
-  assert.match(setting.description, /默认预置一个 IPv4 前缀 https:\/\/v4\.gh-proxy\.org/);
-  assert.match(setting.description, /留空/);
-  assert.match(setting.description, /直连/);
-  assert.doesNotMatch(setting.description, /不内置任何镜像/);
-  assert.match(setting.localizations.zh.description, /默认预置一个 IPv4 前缀/);
-  assert.match(setting.localizations.zh.description, /留空（留空 = 直连 GitHub）/);
-  assert.match(setting.localizations.en.description, /https:\/\/v4\.gh-proxy\.org/);
-  assert.match(setting.localizations.en.description, /leave the field empty/i);
-  assert.doesNotMatch(setting.localizations.en.description, /no mirror is built in/i);
-});
-
-test('只填一行前缀时解析出一条并直接使用', async () => {
-  const plugin = loadPlugin(ok, { prefixes: 'https://v4.gh-proxy.org', probeEnabled: false });
-  const view = plugin.view('prefix-status');
-  const state = view.init(makeCtx());
-  view.render(state);
-  plugin.clock.advance(0);
-  await waitFor(() => plugin.writes.some((entry) => entry.key === 'prefixes:v1'), 2000, '单行前缀写入缓存');
+test('旧 probeEnabled=false 被忽略：打开设置页仍然测速', async () => {
+  const plugin = loadPlugin(ok, { prefixes: 'https://p1.example\nhttps://p2.example', probeEnabled: false });
+  await openSettings(plugin);
+  assert.equal(plugin.calls.length, 2, '两个前缀都会测速');
   const cache = plugin.probeState();
-  assert.deepEqual(cache.order, ['https://v4.gh-proxy.org']);
-  assert.equal(cache.best, 'https://v4.gh-proxy.org');
-  assert.equal(plugin.calls.length, 0, '探测关闭时不发请求');
-  const text = collectText(view.render(state)).join(' ');
-  assert.match(text, /前缀列表：1 个/);
-  assert.match(text, /https:\/\/v4\.gh-proxy\.org/);
+  assert.ok(cache.order.indexOf(cache.best) === 0, 'best 是测速顺序里的第一个');
+  assert.deepEqual(cache.order.slice().sort(), ['https://p1.example', 'https://p2.example']);
+  const config = plugin.configState();
+  assert.equal(Object.prototype.hasOwnProperty.call(config, 'probeEnabled'), false);
 });
 
-test('前缀为空时直连，不探测', async () => {
-  const plugin = loadPlugin(ok, { prefixes: '' });
-  plugin.view('prefix-status').init(makeCtx());
-  plugin.clock.advance(0);
-  await waitFor(() => plugin.writes.some((entry) => entry.key === 'prefixes:v1'), 2000, '空前缀写入');
-  assert.equal(plugin.calls.length, 0);
-  const state = plugin.probeState();
-  assert.equal(state.best, null);
-  assert.deepEqual(state.order, []);
-  assert.ok(state.checkedAt > 0, '空前缀列表也必须写 checkedAt');
+test('manifest 只剩一个设置视图，没有 settings 表单与已删字段', () => {
+  const manifest = JSON.parse(fs.readFileSync(new URL('../manifest.json', import.meta.url), 'utf8'));
+  assert.equal(manifest.version, '0.2.2');
+  assert.equal(manifest.settings, undefined, '宿主设置表单已移除');
+  const settingsViews = manifest.contributes.views.filter((view) => view.location === 'settings');
+  assert.equal(settingsViews.length, 1);
+  assert.equal(settingsViews[0].id, 'settings');
+  assert.equal(settingsViews[0].title, '设置');
+  assert.doesNotMatch(manifest.description, /token/i);
+  assert.doesNotMatch(manifest.description, /设置页开关/);
 });
 
-test('启动与搜索页 init 都不探测，也不设定时器', async () => {
+test('默认配置预置一个 IPv4 前缀，留空即直连', async () => {
+  const fresh = loadPlugin(ok, { probeUrl: '' });
+  await waitFor(() => fresh.configState() !== null, 1000, '启动时迁移默认配置');
+  assert.deepEqual(fresh.configState().prefixes, ['https://v4.gh-proxy.org']);
+  assert.match(fresh.configState().probeUrl, /^https:\/\/raw\.githubusercontent\.com\//);
+
+  const empty = loadPlugin(ok, { prefixes: '' });
+  const view = empty.view('settings');
+  const state = view.init(makeCtx());
+  empty.clock.advance(0);
+  await waitFor(() => empty.writes.some((entry) => entry.key === 'prefixes:v1'), 2000, '空前缀写入缓存');
+  assert.equal(empty.calls.length, 0, '空前缀不探测');
+  assert.deepEqual(empty.configState().prefixes, []);
+  assert.match(collectText(view.render(state)).join(' '), /未配置前缀，当前直连 GitHub/);
+});
+
+test('启动与搜索页 init 都不测速，只迁移配置', async () => {
   const plugin = loadPlugin(ok, { prefixes: 'https://p.example' });
+  await waitFor(() => plugin.configState() !== null, 1000, '配置迁移');
   const search = plugin.view('search');
   const state = search.init(makeCtx());
   validateTree(search.render(state));
   await delay(20);
   plugin.clock.advance(0);
   await delay(20);
-  assert.equal(plugin.calls.length, 0, '搜索页不应发起探测');
-  assert.equal(plugin.writes.length, 0, '搜索页不应写探测缓存');
+  assert.equal(plugin.calls.length, 0, '搜索页不应发起测速');
+  assert.equal(plugin.probeState(), null, '搜索页不应写探测缓存');
   assert.equal(plugin.clock.timeoutCount(), 0, '启动不应留下探测定时器');
 });
 
-test('prefix-status 与 search 的 init 同步返回首帧，不等待探测', () => {
-  const plugin = loadPlugin(async () => new Promise(() => {}), { prefixes: 'https://slow.example' });
-  const view = plugin.view('prefix-status');
+test('settings 与 search 的 init 同步返回首帧', () => {
+  const plugin = loadPlugin(async () => fullTimeout(), { prefixes: 'https://slow.example' });
+  const view = plugin.view('settings');
   const state = view.init(makeCtx());
-  assert.equal(typeof state.then, 'undefined', 'init 不能返回 Promise');
-
-  const tree = view.render(state);
-  validateTree(tree);
-  const text = collectText(tree).join(' ');
-  assert.match(text, /正在探测|尚未探测/);
-  assert.match(text, /立即探测|正在探测/);
+  validateTree(view.render(state));
+  const text = collectText(view.render(state)).join(' ');
+  assert.match(text, /1 个前缀 · 超时 5 秒/);
+  assert.match(text, /测速/);
 
   const search = plugin.view('search');
   const searchState = search.init(makeCtx());
@@ -251,98 +218,204 @@ test('prefix-status 与 search 的 init 同步返回首帧，不等待探测', (
   validateTree(search.render(searchState));
 });
 
-test('空前缀首帧显示未配置前缀与立即探测', () => {
-  const plugin = loadPlugin(ok, { prefixes: '' });
-  const view = plugin.view('prefix-status');
-  const state = view.init(makeCtx());
-  const text = collectText(view.render(state)).join(' ');
-  assert.match(text, /前缀列表已清空，当前直连 GitHub/);
-  assert.match(text, /https:\/\/v4\.gh-proxy\.org/);
-  assert.match(text, /立即探测/);
-});
+test('添加前缀：去尾斜杠、拒绝非法与大小写重复', async () => {
+  const plugin = loadPlugin(ok, { prefixes: 'https://a.example' });
+  const { view, state } = await openSettings(plugin);
 
-test('探测完成后首帧显示每个前缀耗时与上次探测时间', async () => {
-  const plugin = loadPlugin(ok, { prefixes: 'https://p.example', probeEnabled: true });
-  const view = plugin.view('prefix-status');
-  let refreshes = 0;
-  const state = view.init({
-    ...makeCtx(),
-    refresh() {
-      refreshes += 1;
-    },
-  });
+  view.event(state, { node: 'root/addRow/prefixInput', type: 'change', value: 'https://b.example/' });
+  view.event(state, { node: 'root/addRow/addPrefix', type: 'press' });
+  await waitFor(() => plugin.configState().prefixes.length === 2, 1000, '添加后写配置');
+  assert.deepEqual(plugin.configState().prefixes, ['https://a.example', 'https://b.example']);
+  assert.equal(state.prefixInput, '');
+  const callsAfterAdd = plugin.calls.length;
+  await delay(30);
   plugin.clock.advance(0);
-  await waitFor(() => plugin.writes.some((entry) => entry.key === 'prefixes:v1'), 2000, '探测完成写入');
-  await waitFor(() => refreshes > 0, 2000, '探测完成后 refresh');
+  await delay(30);
+  assert.equal(plugin.calls.length, callsAfterAdd, '添加后不应自动测速');
+  assert.match(collectText(view.render(state)).join(' '), /未测速/);
 
-  const text = collectText(view.render(state)).join(' ');
-  assert.match(text, /当前最佳：https:\/\/p\.example/);
-  assert.match(text, /https:\/\/p\.example — ok（\d+ ms）/);
-  assert.match(text, /最近探测：/);
+  view.event(state, { node: 'root/addRow/prefixInput', type: 'change', value: 'https://A.EXAMPLE' });
+  view.event(state, { node: 'root/addRow/prefixInput', type: 'submit', value: 'https://A.EXAMPLE' });
+  assert.match(state.prefixError, /已经在列表里/);
+  assert.equal(plugin.configState().prefixes.length, 2);
+
+  view.event(state, { node: 'root/addRow/prefixInput', type: 'change', value: 'ftp://bad.example' });
+  view.event(state, { node: 'root/addRow/addPrefix', type: 'press' });
+  assert.match(state.prefixError, /不是 http\(s\) 地址/);
+  assert.equal(plugin.configState().prefixes.length, 2);
+  assert.match(collectText(view.render(state)).join(' '), /不是 http\(s\) 地址/);
 });
 
-test('读到未改变签名的缓存时，打开设置页不再探测', async () => {
-  const prefixes = 'https://p.example';
-  const plugin = loadPlugin(ok, { prefixes, probeEnabled: true }, { 'prefixes:v1': cached(prefixes) });
-  const view = plugin.view('prefix-status');
-  const state = view.init(makeCtx());
-  await delay(20);
+test('删除前缀持久化并重测速，回车也能提交添加', async () => {
+  const plugin = loadPlugin(ok, { prefixes: 'https://a.example\nhttps://b.example' });
+  const { view, state } = await openSettings(plugin);
+  view.event(state, { node: 'root/prefixList/prefixRow-0/rm:0', type: 'press' });
+  await waitFor(() => plugin.configState().prefixes.length === 1, 1000, '删除后写配置');
+  assert.deepEqual(plugin.configState().prefixes, ['https://b.example']);
   plugin.clock.advance(0);
-  await delay(20);
-  assert.equal(plugin.calls.length, 0);
-  assert.equal(plugin.clock.timeoutCount(), 0);
-  assert.match(collectText(view.render(state)).join(' '), /当前最佳：https:\/\/p\.example/);
-});
-
-test('缓存签名与当前设置不一致时，打开设置页重新探测', async () => {
-  const plugin = loadPlugin(
-    ok,
-    { prefixes: 'https://new.example', probeEnabled: true },
-    { 'prefixes:v1': cached('https://old.example') },
+  await waitFor(
+    () => plugin.calls.filter((call) => call.url.startsWith('https://b.example/')).length >= 2,
+    1000,
+    '删除后重测速',
   );
-  plugin.view('prefix-status').init(makeCtx());
-  await waitFor(() => plugin.clock.timeoutCount() > 0, 1000, '签名变化后安排探测');
-  plugin.clock.advance(0);
-  await waitFor(() => plugin.calls.length === 1, 1000, '签名变化后发起探测');
-  assert.match(plugin.calls[0].url, /^https:\/\/new\.example\//);
-  const write = plugin.probeState();
-  assert.equal(write.signature, signature('https://new.example'));
+
+  view.event(state, { node: 'root/addRow/prefixInput', type: 'change', value: 'https://c.example' });
+  view.event(state, { node: 'root/addRow/prefixInput', type: 'submit', value: 'https://c.example' });
+  await waitFor(
+    () => plugin.configState().prefixes.indexOf('https://c.example') !== -1,
+    1000,
+    '回车提交添加',
+  );
 });
 
-test('「立即探测」触发同一套 probe 并渲染每个前缀的耗时', async () => {
-  const prefixes = 'https://p.example';
-  const plugin = loadPlugin(ok, { prefixes, probeEnabled: true }, { 'prefixes:v1': cached(prefixes) });
-  const view = plugin.view('prefix-status');
+test('测速中删除前缀：旧结果不会把已删前缀写回配置', async () => {
+  const plugin = loadPlugin(
+    async (opts) => {
+      if (opts.url.startsWith('https://a.example/')) return fullTimeout();
+      return ok();
+    },
+    { prefixes: 'https://a.example\nhttps://b.example' },
+  );
+  const view = plugin.view('settings');
   const state = view.init(makeCtx());
+  plugin.clock.advance(0);
+  await waitFor(() => plugin.calls.length === 2, 2000, '两个前缀开始测速');
+
+  view.event(state, { node: 'root/prefixList/prefixRow-0/rm:0', type: 'press' });
+  await waitFor(() => plugin.configState().prefixes.indexOf('https://a.example') === -1, 1000, '删除写配置');
+
+  plugin.clock.advance(5000);
   await delay(20);
   plugin.clock.advance(0);
-  await delay(20);
-  assert.equal(plugin.calls.length, 0);
-
-  const returned = view.event(state, { node: 'root/probeNow', type: 'press' });
-  assert.equal(typeof returned?.then, 'undefined', 'event 不能返回 Promise');
-  assert.equal(plugin.calls.length, 0, 'event 返回前不应发探测请求');
-  assert.match(collectText(view.render(state)).join(' '), /正在探测/);
-
-  plugin.clock.advance(0);
-  await waitFor(() => plugin.calls.length === 1, 1000, '立即探测请求启动');
-  await waitFor(() => plugin.writes.some((entry) => entry.key === 'prefixes:v1'), 2000, '立即探测写入');
-
-  const tree = view.render(state);
-  validateTree(tree);
-  const text = collectText(tree).join(' ');
-  assert.match(text, /立即探测|正在探测/);
-  assert.match(text, /https:\/\/p\.example — ok（\d+ ms）/);
+  await waitFor(() => plugin.probeState() !== null, 2000, '排队的重测写入缓存');
+  assert.deepEqual(plugin.configState().prefixes, ['https://b.example']);
+  const cache = plugin.probeState();
+  assert.deepEqual(cache.order, ['https://b.example']);
+  assert.equal(cache.best, 'https://b.example');
+  assert.deepEqual(cache.failed, []);
 });
 
-test('前缀对探测路径返回 404 仍视为可达', async () => {
+test('探测地址非法时不保存，合法时保存并重测速', async () => {
+  const plugin = loadPlugin(ok, { prefixes: 'https://a.example' });
+  const { view, state } = await openSettings(plugin);
+
+  view.event(state, { node: 'root/probeUrlRow/probeUrl', type: 'change', value: 'notaurl' });
+  assert.match(state.probeUrlError, /http\(s\)/);
+  assert.equal(plugin.configState().probeUrl, 'https://github.com/robots.txt');
+
+  const before = plugin.calls.length;
+  view.event(state, { node: 'root/probeUrlRow/probeUrl', type: 'change', value: 'https://probe2.example/x' });
+  assert.equal(state.probeUrlError, '');
+  assert.equal(plugin.configState().probeUrl, 'https://probe2.example/x');
+  plugin.clock.advance(0);
+  await waitFor(() => plugin.calls.length > before, 1000, '改探测地址后重测速');
+  assert.ok(plugin.calls[plugin.calls.length - 1].url.startsWith('https://a.example/https://probe2.example/x'));
+});
+
+test('测速按钮触发同一套探测，测速中按钮禁用并显示省略号', async () => {
+  const plugin = loadPlugin(ok, { prefixes: 'https://p.example' });
+  const { view, state } = await openSettings(plugin);
+  const before = plugin.calls.length;
+
+  view.event(state, { node: 'root/speedRow/speedTest', type: 'press' });
+  const probingTree = view.render(state);
+  validateTree(probingTree);
+  const button = probingTree.c.find((node) => node.p.key === 'speedRow').c[0];
+  assert.equal(button.p.disabled, true);
+  assert.match(collectText(probingTree).join(' '), /测速中…/);
+
+  plugin.clock.advance(0);
+  await waitFor(() => plugin.calls.length > before, 1000, '测速按钮发起探测');
+  await waitFor(() => plugin.writes.filter((entry) => entry.key === 'prefixes:v1').length >= 2, 2000, '再次写入缓存');
+  assert.match(collectText(view.render(state)).join(' '), /最近测速：/);
+});
+
+test('删除键是纯数字索引：宿主还原路径也不影响删除顺序', async () => {
+  const plugin = loadPlugin(ok, { prefixes: 'https://a.example\nhttps://b.example\nhttps://c.example' });
+  const { view, state } = await openSettings(plugin);
+
+  const buttons = findAll(view.render(state), (node) => node.k === 'button' && /^rm:/.test(String(node.p.key)));
+  assert.deepEqual(
+    buttons.map((node) => node.p.key),
+    ['rm:0', 'rm:1', 'rm:2'],
+    '删除键只含数字，不含 URL 派生字符',
+  );
+
+  view.event(state, { node: 'root/body/prefixList/prefixRow-1/rm:1', type: 'press' });
+  await waitFor(() => plugin.configState().prefixes.length === 2, 1000, '按索引删除后写配置');
+  assert.deepEqual(plugin.configState().prefixes, ['https://a.example', 'https://c.example']);
+  const rows = findAll(view.render(state), (node) => node.k === 'stack' && /^prefixRow-/.test(String(node.p.key)));
+  assert.equal(rows.length, 2, '列表只剩两行');
+});
+
+test('删除越界索引：配置不变且不抛异常', async () => {
+  const plugin = loadPlugin(ok, { prefixes: 'https://a.example\nhttps://b.example' });
+  const { view, state } = await openSettings(plugin);
+  const before = plugin.configState().prefixes.slice();
+
+  assert.doesNotThrow(() => {
+    view.event(state, { node: 'root/body/prefixList/prefixRow-9/rm:9', type: 'press' });
+  });
+  await delay(30);
+  assert.deepEqual(plugin.configState().prefixes, before);
+  assert.equal(state.prefixError, '');
+});
+
+test('添加前缀不自动测速：保持 https scheme 且不发起 fetch', async () => {
+  const plugin = loadPlugin(ok, { prefixes: 'https://a.example' });
+  const { view, state } = await openSettings(plugin);
+  const before = plugin.calls.length;
+
+  view.event(state, { node: 'root/body/addRow/prefixInput', type: 'change', value: 'https://v6.gh-proxy.org' });
+  view.event(state, { node: 'root/body/addRow/addPrefix', type: 'press' });
+  await waitFor(
+    () => plugin.configState().prefixes.indexOf('https://v6.gh-proxy.org') !== -1,
+    1000,
+    '添加后只写配置',
+  );
+  assert.deepEqual(plugin.configState().prefixes, ['https://a.example', 'https://v6.gh-proxy.org']);
+  assert.equal(state.prefixInput, '', '添加后清空输入');
+  assert.equal(state.prefixError, '', '添加后清掉旧错误');
+
+  await delay(30);
+  plugin.clock.advance(0);
+  await delay(30);
+  assert.equal(plugin.calls.length, before, '添加后不应发起探测');
+  assert.equal(plugin.clock.timeoutCount(), 0, '添加后不应排队探测');
+  const text = collectText(view.render(state)).join(' ');
+  assert.match(text, /未测速/);
+});
+
+test('探测失败只显示短语，页面不出现引擎原文与 URL', async () => {
+  const plugin = loadPlugin(
+    async () => {
+      throw new Error('插件运行时错误: fetch 失败: error sending request for url (http://x/)');
+    },
+    { prefixes: 'https://p.example' },
+  );
+  const { view, state } = await openSettings(plugin);
+
+  const text = collectText(view.render(state)).join(' ');
+  assert.match(text, /连接失败/);
+  assert.doesNotMatch(text, /插件运行时错误/);
+  assert.doesNotMatch(text, /for url/);
+  assert.doesNotMatch(text, /http:\/\/x\//);
+  assert.equal(plugin.probeState().reasons['https://p.example'], '连接失败');
+
+  const fiveHundred = loadPlugin(
+    async () => ({ status: 502, headers: {}, body: '', truncated: false }),
+    { prefixes: 'https://q.example' },
+  );
+  const bad = await openSettings(fiveHundred);
+  assert.match(collectText(bad.view.render(bad.state)).join(' '), /HTTP 502/);
+});
+
+test('前缀探测 404 仍视为可达', async () => {
   const plugin = loadPlugin(
     async () => ({ status: 404, headers: {}, body: '', truncated: false }),
-    { prefixes: 'https://proxy.example', probeEnabled: true },
+    { prefixes: 'https://proxy.example' },
   );
-  plugin.view('prefix-status').init(makeCtx());
-  plugin.clock.advance(0);
-  await waitFor(() => plugin.writes.some((entry) => entry.key === 'prefixes:v1'), 2000, '404 前缀探测写入');
+  await openSettings(plugin);
   const state = plugin.probeState();
   assert.equal(state.best, 'https://proxy.example');
   assert.deepEqual(state.order, ['https://proxy.example']);

@@ -177,14 +177,11 @@ export function loadPlugin(fetchImpl = async () => jsonResponse(200, {}), settin
   const store = new Map(Object.entries(initialStorage));
   const writes = [];
   const clock = makeClock();
+  // 模拟升级前的 flux.settings：旧字段仍在时 main.js 会迁移到 cfg:v1。
   const mergedSettings = {
-    token: '',
     sort: 'best',
     perPage: 20,
-    prefixes: '',
-    probeEnabled: true,
     probeUrl: 'https://github.com/robots.txt',
-    verbose: false,
     ...settings,
   };
 
@@ -264,21 +261,26 @@ export function loadPlugin(fetchImpl = async () => jsonResponse(200, {}), settin
       const raw = store.get('prefixes:v1');
       return raw ? JSON.parse(raw) : null;
     },
+    configState() {
+      const raw = store.get('cfg:v1');
+      return raw ? JSON.parse(raw) : null;
+    },
     classify: sandbox.classifyGitHubInput,
   };
 }
 
-export function loadResolver({ settings = {}, storage = {}, fetchImpl } = {}) {
+export function loadResolver({ config = {}, storage = {}, fetchImpl } = {}) {
   const calls = [];
-  const store = new Map(Object.entries(storage));
+  const mergedConfig = {
+    prefixes: [],
+    probeUrl: 'https://github.com/robots.txt',
+    perPage: 20,
+    sort: 'best',
+    ...config,
+  };
+  const store = new Map(Object.entries({ 'cfg:v1': JSON.stringify(mergedConfig), ...storage }));
   const flux = {
-    settings: {
-      prefixes: '',
-      probeEnabled: true,
-      probeUrl: 'https://github.com/robots.txt',
-      verbose: false,
-      ...settings,
-    },
+    settings: {},
     storage: {
       async get(key) {
         return store.has(key) ? store.get(key) : null;
@@ -297,7 +299,7 @@ export function loadResolver({ settings = {}, storage = {}, fetchImpl } = {}) {
   const sandbox = { flux, console: { log() {}, info() {}, warn() {}, error() {} } };
   vm.runInNewContext(resolverSource, sandbox, { filename: 'resolve.js' });
   assert.equal(typeof sandbox.resolve, 'function', 'resolve.js 必须挂载 globalThis.resolve');
-  return { resolve: sandbox.resolve, calls, store, settings: flux.settings };
+  return { resolve: sandbox.resolve, calls, store, config: mergedConfig };
 }
 
 // 执行 flux.timers 里排队的 0ms 网络任务，并让 Promise 链完成。

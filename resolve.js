@@ -2,26 +2,18 @@
 
 // GitHub 下载前缀改写（resolver）。
 //
-// main 已经把探测结果写进 flux.storage（best / order / checkedAt）。本脚本只读缓存：
+// main 已经把探测结果写进 flux.storage（best / order / checkedAt）。本脚本只读配置与缓存：
 //   - best 可用就用 best，否则用 order 第一个。
-//   - 缓存为空或超过 2 个探测间隔时，按设置顺序最多试前 2 个前缀
+//   - 缓存为空或超过 2 个探测间隔时，按 cfg:v1 里的前缀顺序最多试前 2 个前缀
 //     （GET + Range: bytes=0-0，失败立刻换下一个），成功即改写并写回缓存；
 //     都不行再直连。第二个探测只在第一次快速失败后启动，避免吃穿 12 秒预算。
 //   - 只接管下载型路径；仓库主页、Issue、PR 等返回 null，交给 FluxDown 正常处理。
 
 var STORE_KEY = 'prefixes:v1';
+var CONFIG_KEY = 'cfg:v1';
 var DEFAULT_PROBE_URL = 'https://raw.githubusercontent.com/github/gitignore/main/Node.gitignore';
+var PROBE_INTERVAL_MIN = 5;
 var USER_AGENT = 'fluxdown-github-helper';
-
-function log(text) {
-  try {
-    if (flux.settings && (flux.settings.verbose === true || flux.settings.verbose === 'true')) {
-      flux.logger.info('[github-helper] ' + text);
-    }
-  } catch (err) {
-    // 日志不可用不影响解析。
-  }
-}
 
 function errorText(err) {
   if (err === null || err === undefined) return '未知错误';
@@ -34,30 +26,50 @@ function isHttpPrefix(value) {
   return typeof value === 'string' && /^https?:\/\/[^\s\/?#]+/i.test(value) && !/\s/.test(value);
 }
 
-function parsePrefixList(raw) {
-  var text = typeof raw === 'string' ? raw : raw === null || raw === undefined ? '' : String(raw);
-  var lines = text.split(/\r?\n/);
+async function readConfig() {
+  try {
+    if (!flux.storage || typeof flux.storage.get !== 'function') return null;
+    var raw = await flux.storage.get(CONFIG_KEY);
+    if (!raw) return null;
+    var value = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    return value && typeof value === 'object' ? value : null;
+  } catch (err) {
+    return null;
+  }
+}
+
+function normalizePrefixKey(value) {
+  return String(value === null || value === undefined ? '' : value)
+    .trim()
+    .replace(/\/+$/, '')
+    .toLowerCase();
+}
+
+function configPrefixes(config) {
+  if (!config || !Array.isArray(config.prefixes)) return [];
   var prefixes = [];
-  for (var i = 0; i < lines.length; i += 1) {
-    var line = lines[i].trim();
-    if (!line || line.charAt(0) === '#') continue;
-    if (line.length > 512 || !isHttpPrefix(line)) continue;
-    var normalized = line.replace(/\/+$/, '');
-    if (prefixes.indexOf(normalized) === -1) prefixes.push(normalized);
+  for (var i = 0; i < config.prefixes.length; i += 1) {
+    var value = String(config.prefixes[i] === null || config.prefixes[i] === undefined ? '' : config.prefixes[i])
+      .trim()
+      .replace(/\/+$/, '');
+    if (!isHttpPrefix(value) || prefixes.indexOf(value) !== -1) continue;
+    prefixes.push(value);
   }
   return prefixes;
+}
+
+function configProbeUrl(config) {
+  var value = config && typeof config.probeUrl === 'string' ? config.probeUrl.trim() : '';
+  return isHttpPrefix(value) ? value : DEFAULT_PROBE_URL;
 }
 
 function joinPrefix(prefix, url) {
   return String(prefix).replace(/\/+$/, '') + '/' + String(url);
 }
 
-function clampInt(value, min, max, fallback) {
-  var parsed = Math.floor(Number(value));
-  if (!Number.isFinite(parsed)) return fallback;
-  if (parsed < min) return min;
-  if (parsed > max) return max;
-  return parsed;
+// 签名资产判据：release-assets 的 Azure 直链把签名放在 query 里，出现 sig= 或 se= 即视为签名 URL。
+function hasAssetSignature(query) {
+  return /(?:^|[?&])(?:sig|se)=/i.test(query);
 }
 
 function splitUrl(url) {
@@ -83,9 +95,14 @@ function downloadTarget(url) {
     host === 'codeload.github.com' ||
     host === 'raw.githubusercontent.com' ||
     host === 'objects.githubusercontent.com' ||
-    host === 'gist.githubusercontent.com'
+    host === 'gist.githubusercontent.com' ||
+    host === 'media.githubusercontent.com'
   ) {
-    return { url: full };
+    return { url: full, signedAsset: false };
+  }
+  // release-assets 的 query 里带 sig/se/jwt，改写时必须原样保留。
+  if (host === 'release-assets.githubusercontent.com') {
+    return { url: full, signedAsset: hasAssetSignature(parts.query) };
   }
   if (host !== 'github.com' && host !== 'www.github.com') return null;
 
@@ -99,13 +116,14 @@ function downloadTarget(url) {
     /^\/releases\/latest\/download\//.test(rest) ||
     /^\/raw\//.test(rest)
   ) {
-    return { url: full };
+    return { url: full, signedAsset: false };
   }
   if (/^\/blob\//.test(rest)) {
     var blob = /^\/blob\/(.+)$/.exec(rest);
     if (!blob) return null;
     return {
       url: 'https://raw.githubusercontent.com/' + repoMatch[1] + '/' + repoMatch[2] + '/' + blob[1] + parts.query,
+      signedAsset: false,
     };
   }
   return null;
@@ -163,6 +181,28 @@ async function verifyPrefix(prefix, probeUrl) {
   }
 }
 
+// 签名资产被某前缀拒绝后记在 assetBlocked 里，避免每个任务都多打一次请求；脏数据按缺失处理。
+function assetBlockMap(cache) {
+  var value = cache && typeof cache === 'object' ? cache.assetBlocked : null;
+  return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
+}
+
+// 签名资产只试当前前缀一次：0 < status < 400（200/206/416 都算通过）才改写。
+// rejected 只表示前缀明确拒绝（4xx/5xx）；网络错误不算拒绝，不写进 assetBlocked。
+async function probeAsset(prefix, url) {
+  try {
+    var res = await flux.fetch({
+      url: joinPrefix(prefix, url),
+      method: 'GET',
+      headers: { 'user-agent': USER_AGENT, range: 'bytes=0-0' },
+    });
+    var status = res && typeof res.status === 'number' ? res.status : 0;
+    return { ok: status > 0 && status < 400, rejected: status >= 400, status: status };
+  } catch (err) {
+    return { ok: false, rejected: false, status: 0, reason: errorText(err) };
+  }
+}
+
 globalThis.resolve = async function (ctx) {
   try {
     if (ctx && ctx.signal && ctx.signal.aborted) throw new Error('Task aborted');
@@ -172,20 +212,22 @@ globalThis.resolve = async function (ctx) {
     var target = downloadTarget(original);
     if (!target) return null;
 
-    var settings = flux.settings || {};
-    var configured = parsePrefixList(settings.prefixes);
+    var config = await readConfig();
+    var configured = configPrefixes(config);
     var cache = await readCache();
     var order = cache && Array.isArray(cache.order) ? cache.order.filter(isHttpPrefix) : [];
     var best = cache && isHttpPrefix(cache.best) ? cache.best : '';
-    var probeUrl = isHttpPrefix(String(settings.probeUrl || '').trim())
-      ? String(settings.probeUrl).trim()
-      : DEFAULT_PROBE_URL;
-    var intervalMin = clampInt(settings.probeIntervalMin, 1, 60, 5);
-    var probeSetting = settings.probeEnabled;
-    var probeEnabled =
-      probeSetting === undefined || probeSetting === null
-        ? true
-        : probeSetting === true || probeSetting === 'true' || probeSetting === 1 || probeSetting === '1';
+    // 配置是前缀集合的唯一来源：缓存里已被删除的前缀（或已清空的列表）不再使用。
+    if (config && Array.isArray(config.prefixes)) {
+      var allowed = {};
+      for (var ci = 0; ci < configured.length; ci += 1) allowed[normalizePrefixKey(configured[ci])] = true;
+      order = order.filter(function (value) {
+        return allowed[normalizePrefixKey(value)] === true;
+      });
+      if (best && allowed[normalizePrefixKey(best)] !== true) best = '';
+    }
+    var probeUrl = configProbeUrl(config);
+    var intervalMin = PROBE_INTERVAL_MIN;
 
     var chosen = best || order[0] || '';
 
@@ -196,9 +238,28 @@ globalThis.resolve = async function (ctx) {
     }
     if (chosen && alreadyPrefixed(target.url, known)) return { url: target.url };
 
+    // 签名资产 URL：只对 chosen 试一次。失败不记 failed、不动 best/order、也不刷新 checkedAt——
+    // 前缀对普通探测仍是好的，只是这类签名 URL 它不代理。
+    if (target.signedAsset) {
+      // 缓存为空时用配置里的第一个前缀，仍然只试这一个，不回落到普通多前缀探测。
+      var assetPrefix = chosen || configured[0] || '';
+      if (!assetPrefix || alreadyPrefixed(target.url, [assetPrefix])) return { url: target.url };
+      var blocked = assetBlockMap(cache);
+      if (blocked && blocked[normalizePrefixKey(assetPrefix)] === true) return { url: target.url };
+      var assetProbe = await probeAsset(assetPrefix, target.url);
+      if (assetProbe.ok) return { url: joinPrefix(assetPrefix, target.url) };
+      if (assetProbe.rejected) {
+        var blockedCache = cache && typeof cache === 'object' ? cache : {};
+        if (!assetBlockMap(blockedCache)) blockedCache.assetBlocked = {};
+        blockedCache.assetBlocked[normalizePrefixKey(assetPrefix)] = true;
+        await writeCache(blockedCache);
+      }
+      return { url: target.url };
+    }
+
     var checkedAt = Number(cache && cache.checkedAt) || 0;
     var stale = !checkedAt || Date.now() - checkedAt > intervalMin * 2 * 60000;
-    if (stale && probeEnabled) {
+    if (stale) {
       var candidates = [];
       function addCandidate(value) {
         if (!isHttpPrefix(value) || candidates.indexOf(value) !== -1) return;
@@ -225,7 +286,6 @@ globalThis.resolve = async function (ctx) {
           chosen = candidate;
           break;
         }
-        log('前缀 ' + candidate + ' 探测失败：' + (probe.reason || '不可用'));
       }
 
       if (attempts.length) {
@@ -259,13 +319,11 @@ globalThis.resolve = async function (ctx) {
     }
 
     if (!chosen) {
-      log('没有可用前缀，直连');
       return { url: target.url };
     }
 
     return { url: joinPrefix(chosen, target.url) };
   } catch (err) {
-    log('解析失败：' + errorText(err));
     return null;
   }
 };

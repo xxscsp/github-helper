@@ -241,13 +241,13 @@ test('搜索结果行数据含 Stars/Watching/Forks 并按 k 缩写', async () =
   );
 });
 
-test('设置里的默认排序生效', async () => {
+test('搜索排序默认最佳匹配，不再读取旧 settings.sort', async () => {
   const plugin = makeSearchPlugin({ sort: 'stars' });
   const view = plugin.view('search');
   const state = await view.init(makeCtx());
-  assert.equal(state.sort, 'stars');
+  assert.equal(state.sort, 'best');
   await event(plugin, view, state, { node: 'root/toolbar/q', type: 'submit', value: 'fluxdown' });
-  assert.ok(searchUrl(plugin.calls).url.includes('sort=stars'));
+  assert.ok(!searchUrl(plugin.calls).url.includes('sort='), '最佳匹配不带 sort 参数');
 });
 
 test('搜索结果行只有一个「检索仓库」动作并直接进入详情', async () => {
@@ -405,7 +405,7 @@ test('检索仓库命中缓存时不再 fetch', async () => {
       }
       return jsonResponse(404, { message: 'not found' });
     },
-    { prefixes: '', verbose: true },
+    { prefixes: '' },
   );
   const view = plugin.view('search');
   const state = await view.init(makeCtx());
@@ -426,7 +426,6 @@ test('检索仓库命中缓存时不再 fetch', async () => {
   await event(plugin, view, state, action);
   assert.equal(releaseCalls, 1, '第二次应命中缓存');
   assert.equal(state.detail.releases.length, 1);
-  assert.ok(plugin.logs.some((entry) => String(entry[1]).includes('[cache] releases hit')));
 });
 
 test('搜索翻页命中缓存时立即替换且不再 fetch', async () => {
@@ -453,7 +452,7 @@ test('搜索翻页命中缓存时立即替换且不再 fetch', async () => {
       }
       return jsonResponse(404, { message: 'not found' });
     },
-    { prefixes: '', verbose: true },
+    { prefixes: '' },
   );
   const view = plugin.view('search');
   const state = await view.init(makeCtx());
@@ -467,7 +466,6 @@ test('搜索翻页命中缓存时立即替换且不再 fetch', async () => {
   assert.equal(state.page, 1);
   assert.equal(state.repos[0].fullName, 'owner/repo-1');
   assert.match(state.status, /当前第 1 页（缓存，耗时 \d+ ms）/);
-  assert.ok(plugin.logs.some((entry) => String(entry[1]).includes('[cache] search hit')));
 });
 
 test('搜索成功后后台预取下一页，翻页直接命中缓存', async () => {
@@ -496,7 +494,7 @@ test('搜索成功后后台预取下一页，翻页直接命中缓存', async ()
       }
       return jsonResponse(404, { message: 'not found' });
     },
-    { prefixes: '', verbose: true },
+    { prefixes: '' },
   );
   const view = plugin.view('search');
   const state = await view.init(makeCtx());
@@ -509,7 +507,6 @@ test('搜索成功后后台预取下一页，翻页直接命中缓存', async ()
   assert.equal(plugin.calls.length, before, '命中预取缓存不应再 fetch');
   assert.equal(state.page, 2);
   assert.match(state.status, /当前第 2 页（缓存，耗时 \d+ ms）/);
-  assert.ok(plugin.logs.some((entry) => String(entry[1]).includes('[cache] search prefetch')));
 });
 
 test('点页码同一帧进入加载态并禁用分页按钮', async () => {
@@ -1112,7 +1109,6 @@ test('多个 Release 不渲染分页/加载更多，只显示选中标签资产'
     assets: [],
   }));
   const plugin = makeRepoPlugin({ releases, tags: [{ name: 'v0' }] });
-  plugin.settings.verbose = true;
   const view = plugin.view('search');
   const state = await view.init(makeCtx());
   await event(plugin, view, state, {
@@ -1122,7 +1118,6 @@ test('多个 Release 不渲染分页/加载更多，只显示选中标签资产'
   });
   assert.equal(state.detail.releases.length, 10);
   assert.equal(plugin.calls.filter((call) => call.url.includes('/releases?')).length, 1);
-  assert.ok(!plugin.logs.some((entry) => String(entry[1]).includes('release prefetch')));
 
   const tree = view.render(state);
   validateTree(tree);
@@ -1147,7 +1142,7 @@ test('status 0 自动重试一次，成功后显示真实耗时', async () => {
       return jsonResponse(200, [RELEASE_ONE]);
     }
     return jsonResponse(404, { message: 'not found' });
-  }, { prefixes: '', verbose: true });
+  }, { prefixes: '' });
   const view = plugin.view('search');
   const state = await view.init(makeCtx());
   await event(plugin, view, state, {
@@ -1159,7 +1154,6 @@ test('status 0 自动重试一次，成功后显示真实耗时', async () => {
   assert.equal(releaseAttempts, 2, 'status 0 只重试一次');
   assert.equal(state.detail.releases.length, 1);
   assert.match(state.status, /耗时 \d+\.\d s/);
-  assert.ok(plugin.logs.some((entry) => String(entry[1]).includes('[api] retry')));
   const releaseCalls = plugin.calls.filter((call) => call.url.includes('/releases?'));
   assert.equal(releaseCalls.length, 2);
   assert.match(releaseCalls[1].url, /per_page=10/);
@@ -1235,8 +1229,8 @@ test('结果卡控制条：作者/语言下拉取当前页去重值，选择只�
   const card = find(tree, (n) => n.p.key === 'resultsCard');
   assert.deepEqual(
     Array.from(card.c, (child) => child.p.key),
-    ['resultControls', 'results'],
-    '控制条在结果卡内、表格上方',
+    ['resultControls', 'results', 'searchPager'],
+    '控制条在结果卡内、表格上方，分页行始终显示',
   );
 
   const author = find(tree, (n) => n.p.key === 'authorFilter');
@@ -1361,4 +1355,73 @@ test('排序箭头：带 order 重搜回到第 1 页，Watching/最佳匹配只�
     '最佳匹配升序时本地反向当前页',
   );
   assert.equal(state.repos[0].fullName, 'lonnnnnng/fluxdown', '不改动 state.repos 原始顺序');
+});
+
+test('分页行始终显示每页下拉，默认 20 条，单页时显示共 N 个仓库', async () => {
+  const plugin = makeSearchPlugin();
+  const view = plugin.view('search');
+  const state = await view.init(makeCtx());
+  await event(plugin, view, state, { node: 'root/toolbar/q', type: 'submit', value: 'fluxdown' });
+
+  const tree = view.render(state);
+  const select = find(tree, (n) => n.k === 'select' && n.p.key === 'perPage');
+  assert.ok(select, '只有一页也显示每页下拉');
+  assert.equal(select.p.value, '20');
+  assert.deepEqual(
+    Array.from(select.p.options, (option) => [option.value, option.label]),
+    [
+      ['10', '每页 10 条'],
+      ['20', '每页 20 条'],
+      ['30', '每页 30 条'],
+      ['50', '每页 50 条'],
+    ],
+  );
+  const text = collectText(tree).join(' ');
+  assert.match(text, /共 2 个仓库/);
+  assert.equal(find(tree, (n) => n.p.key === 'pageLabel'), null, '单页不显示页码');
+});
+
+test('切换每页条数保存到 cfg:v1 并回到第 1 页重新搜索', async () => {
+  const plugin = makeSearchPlugin();
+  const view = plugin.view('search');
+  const state = await view.init(makeCtx());
+  await event(plugin, view, state, { node: 'root/toolbar/q', type: 'submit', value: 'fluxdown' });
+  state.page = 2;
+  const before = plugin.calls.length;
+
+  await event(plugin, view, state, { node: 'root/searchPager/perPage', type: 'change', value: '10' });
+  assert.equal(state.page, 1);
+  assert.equal(state.perPage, 10);
+  await waitFor(() => plugin.configState() && plugin.configState().perPage === 10, 1000, 'perPage 写入配置');
+  const last = plugin.calls.filter((call) => call.url.includes('/search/repositories')).pop();
+  assert.ok(plugin.calls.length > before);
+  assert.ok(last.url.includes('per_page=10'));
+  assert.ok(last.url.includes('page=1'));
+  assert.equal(find(view.render(state), (n) => n.p.key === 'perPage').p.value, '10');
+});
+
+test('启动时读取 cfg:v1 的 perPage', async () => {
+  const plugin = loadPlugin(
+    async (opts) => {
+      if (opts.url.includes('/search/repositories')) return jsonResponse(200, SEARCH_PAYLOAD);
+      return jsonResponse(404, { message: 'not found' });
+    },
+    { prefixes: '' },
+    {
+      'cfg:v1': JSON.stringify({
+        prefixes: [],
+        probeUrl: 'https://github.com/robots.txt',
+        perPage: 30,
+        sort: 'best',
+      }),
+    },
+  );
+  await waitFor(() => plugin.configState() && plugin.configState().perPage === 30, 1000, '读取持久化配置');
+  // 让 bootstrap 的 loadConfig() Promise 链完成，搜索页 init 才能读到 cfg:v1。
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  const view = plugin.view('search');
+  const state = await view.init(makeCtx());
+  assert.equal(state.perPage, 30);
+  await event(plugin, view, state, { node: 'root/toolbar/q', type: 'submit', value: 'fluxdown' });
+  assert.ok(searchUrl(plugin.calls).url.includes('per_page=30'));
 });

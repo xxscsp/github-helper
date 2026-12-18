@@ -1,8 +1,8 @@
 {
   "identity": "fluxdown@github-helper",
   "name": "GitHub 仓库检索与加速",
-  "version": "0.2.1",
-  "description": "输入关键词搜索 GitHub 仓库，或粘贴仓库地址（https、git@、ssh、owner/repo）自动切到仓库详情，列出全部 Release 与资产，一键交给 FluxDown 下载；可配置多个下载前缀，单个前缀超过 5 秒无响应自动换下一个。注意：本插件与 GitHub 加速类插件会争用同一批 github.com URL，只能启用其中一个。",
+  "version": "0.2.2",
+  "description": "输入关键词搜索 GitHub 仓库，或粘贴仓库地址（https、git@、ssh、owner/repo）自动切到仓库详情，列出全部 Release 与资产，一键交给 FluxDown 下载；在「设置」页维护下载前缀（可添加/删除、测速后按延迟排序），单个前缀超过 5 秒无响应自动换下一个。注意：本插件与 GitHub 加速类插件会争用同一批 github.com URL，只能启用其中一个。",
   "minAppVersion": "0.6.0",
   "permissions": [
     "tasks",
@@ -20,7 +20,9 @@
           "*://codeload.github.com/*",
           "*://raw.githubusercontent.com/*",
           "*://objects.githubusercontent.com/*",
-          "*://gist.githubusercontent.com/*"
+          "*://gist.githubusercontent.com/*",
+          "*://release-assets.githubusercontent.com/*",
+          "*://media.githubusercontent.com/*"
         ]
       },
       "entry": "resolve.js",
@@ -35,8 +37,8 @@
         "location": "activity"
       },
       {
-        "id": "prefix-status",
-        "title": "下载前缀状态",
+        "id": "settings",
+        "title": "设置",
         "location": "settings"
       }
     ],
@@ -47,167 +49,5 @@
         "palette": true
       }
     ]
-  },
-  "settings": [
-    {
-      "key": "prefixes",
-      "title": "下载前缀（一行一个，顺序即优先级）",
-      "description": "每行一个 http(s) 前缀，按顺序拼在真实 GitHub 下载地址前。默认预置一个 IPv4 前缀 https://v4.gh-proxy.org；不需要就删掉或留空（留空 = 直连 GitHub），想用别的加速器自己一行一个补上。末尾带不带 / 都可以。空行与 # 开头的注释行忽略；非 http(s) 或超过 512 字符的行会被忽略并在「下载前缀状态」里列出。",
-      "type": "string",
-      "widget": "textarea",
-      "default": "https://v4.gh-proxy.org",
-      "localizations": {
-        "en": {
-          "title": "Download prefixes (one per line, first wins)",
-          "description": "One http(s) prefix per line, prepended in order to the real GitHub download URL. One IPv4 prefix, https://v4.gh-proxy.org, is preset by default; remove it or leave the field empty to download directly from GitHub, and add any other accelerator one line each. A trailing slash is optional. Empty lines and lines starting with # are ignored; lines that are not http(s) or longer than 512 characters are ignored and listed under \"Download prefix status\"."
-        },
-        "zh": {
-          "title": "下载前缀（一行一个，顺序即优先级）",
-          "description": "每行一个 http(s) 前缀，按顺序拼在真实 GitHub 下载地址前。默认预置一个 IPv4 前缀 https://v4.gh-proxy.org；不需要就删掉或留空（留空 = 直连 GitHub），想用别的加速器自己一行一个补上。末尾带不带 / 都可以。空行与 # 开头的注释行忽略；非 http(s) 或超过 512 字符的行会被忽略并在「下载前缀状态」里列出。"
-        }
-      }
-    },
-    {
-      "key": "probeEnabled",
-      "title": "打开设置页时探测前缀",
-      "description": "开启后打开「下载前缀状态」页或点「立即探测」时按顺序探测每个前缀，单个前缀超过 5 秒无响应就换下一个；第一个可用的前缀用于所有下载。搜索页与仓库详情不会触发探测。关闭后不探测，直接按列表顺序使用。",
-      "type": "boolean",
-      "widget": "toggle",
-      "default": "true",
-      "localizations": {
-        "en": {
-          "title": "Probe prefixes on the settings page",
-          "description": "When enabled, opening the prefix status page or pressing Probe now probes prefixes in order; one that does not answer within 5 seconds is skipped. The first working prefix is used for all downloads. Search and repository details never trigger a probe. When disabled, no probing runs and the list is used as-is."
-        },
-        "zh": {
-          "title": "打开设置页时探测前缀",
-          "description": "开启后打开「下载前缀状态」页或点「立即探测」时按顺序探测每个前缀，单个前缀超过 5 秒无响应就换下一个；第一个可用的前缀用于所有下载。搜索页与仓库详情不会触发探测。关闭后不探测，直接按列表顺序使用。"
-        }
-      }
-    },
-
-    {
-      "key": "probeUrl",
-      "title": "探测地址",
-      "description": "用于检测前缀是否可用的完整 URL，默认 raw.githubusercontent.com 上的小型文本文件（代理通常支持 raw）。留空则使用默认值。",
-      "type": "string",
-      "widget": "text",
-      "default": "https://raw.githubusercontent.com/github/gitignore/main/Node.gitignore",
-      "localizations": {
-        "en": {
-          "title": "Probe URL",
-          "description": "Full URL used to check whether a prefix works. Default a small raw.githubusercontent.com text file (proxies usually support raw). Leave empty to use the default."
-        },
-        "zh": {
-          "title": "探测地址",
-          "description": "用于检测前缀是否可用的完整 URL，默认 raw.githubusercontent.com 上的小型文本文件（代理通常支持 raw）。留空则使用默认值。"
-        }
-      }
-    },
-    {
-      "key": "token",
-      "title": "GitHub token",
-      "description": "只读 token，用来提高 GitHub API 配额（未登录时搜索每分钟 10 次）。留空则匿名请求。",
-      "type": "string",
-      "widget": "password",
-      "default": "",
-      "sync": false,
-      "localizations": {
-        "en": {
-          "title": "GitHub token",
-          "description": "Read-only token used to raise the GitHub API quota (anonymous search is limited to 10 requests per minute). Leave empty to search anonymously."
-        },
-        "zh": {
-          "title": "GitHub token",
-          "description": "只读 token，用来提高 GitHub API 配额（未登录时搜索每分钟 10 次）。留空则匿名请求。"
-        }
-      }
-    },
-    {
-      "key": "sort",
-      "title": "排序",
-      "description": "关键词搜索结果的排序方式。排序项来自 GitHub 搜索 API（最佳匹配、星数、Fork 数、最近更新）；API 不支持按下载数排序，因此不提供该选项。",
-      "type": "string",
-      "widget": "select",
-      "options": [
-        {
-          "value": "best",
-          "label": "最佳匹配"
-        },
-        {
-          "value": "stars",
-          "label": "星数"
-        },
-        {
-          "value": "updated",
-          "label": "最近更新"
-        },
-        {
-          "value": "forks",
-          "label": "Fork 数"
-        }
-      ],
-      "default": "best",
-      "localizations": {
-        "en": {
-          "title": "Sort",
-          "description": "How keyword search results are ordered. Options come from the GitHub search API (best match, stars, forks, recently updated); the API has no download-count sort, so it is not offered.",
-          "options": {
-            "best": "Best match",
-            "stars": "Stars",
-            "updated": "Recently updated",
-            "forks": "Forks"
-          }
-        },
-        "zh": {
-          "title": "排序",
-          "description": "关键词搜索结果的排序方式。排序项来自 GitHub 搜索 API（最佳匹配、星数、Fork 数、最近更新）；API 不支持按下载数排序，因此不提供该选项。",
-          "options": {
-            "best": "最佳匹配",
-            "stars": "星数",
-            "updated": "最近更新",
-            "forks": "Fork 数"
-          }
-        }
-      }
-    },
-    {
-      "key": "perPage",
-      "title": "每页数量",
-      "description": "每次搜索返回的仓库数量，范围 10–50。",
-      "type": "number",
-      "widget": "number",
-      "min": 10,
-      "max": 50,
-      "default": "20",
-      "localizations": {
-        "en": {
-          "title": "Results per page",
-          "description": "Number of repositories returned per search, 10–50."
-        },
-        "zh": {
-          "title": "每页数量",
-          "description": "每次搜索返回的仓库数量，10–50。"
-        }
-      }
-    },
-    {
-      "key": "verbose",
-      "title": "详细日志",
-      "description": "在插件日志里记录搜索触发、结果行数、请求状态与每个前缀的探测结果。",
-      "type": "boolean",
-      "widget": "toggle",
-      "default": "false",
-      "localizations": {
-        "en": {
-          "title": "Verbose logging",
-          "description": "Log search triggers, result counts, request status and per-prefix probe results in the plugin log."
-        },
-        "zh": {
-          "title": "详细日志",
-          "description": "在插件日志里记录搜索触发、结果行数、请求状态与每个前缀的探测结果。"
-        }
-      }
-    }
-  ]
+  }
 }
