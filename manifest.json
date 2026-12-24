@@ -1,7 +1,6 @@
 {
   "identity": "fluxdown@github-helper",
   "name": "GitHub 仓库检索与加速",
-  "version": "0.2.2",
   "version": "0.2.3",
   "description": "输入关键词搜索 GitHub 仓库，或粘贴仓库地址（https、git@、ssh、owner/repo）自动切到仓库详情，列出全部 Release 与资产，一键交给 FluxDown 下载；在「设置」页维护下载前缀（可添加/删除、测速后按延迟排序），单个前缀超过 5 秒无响应自动换下一个。注意：本插件与 GitHub 加速类插件会争用同一批 github.com URL，只能启用其中一个。",
   "minAppVersion": "0.6.0",
