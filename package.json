@@ -2,6 +2,7 @@
   "name": "github-helper",
   "private": true,
   "version": "0.2.2",
+  "version": "0.2.3",
   "scripts": {
     "test": "node --test test/",
     "pack": "node scripts/pack.mjs",

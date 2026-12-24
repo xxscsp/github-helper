@@ -181,14 +181,22 @@ async function verifyPrefix(prefix, probeUrl) {
   }
 }
 
-// 签名资产被某前缀拒绝后记在 assetBlocked 里，避免每个任务都多打一次请求；脏数据按缺失处理。
+// 时间戳过期判据只此一处：探测缓存和 assetBlocked 共用同一个阈值（2 个探测间隔）。
+function isStale(checkedAt, intervalMin) {
+  var at = Number(checkedAt) || 0;
+  return !at || Date.now() - at > intervalMin * 2 * 60000;
+}
+
+// 签名资产被某前缀拒绝后记在 assetBlocked 里（值为写入时间戳），避免每个任务都多打一次请求；
+// 脏数据按缺失处理。旧版布尔值没有时间戳，按已过期处理，不让它永久拉黑前缀。
 function assetBlockMap(cache) {
   var value = cache && typeof cache === 'object' ? cache.assetBlocked : null;
   return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
 }
 
 // 签名资产只试当前前缀一次：0 < status < 400（200/206/416 都算通过）才改写。
-// rejected 只表示前缀明确拒绝（4xx/5xx）；网络错误不算拒绝，不写进 assetBlocked。
+// rejected 只表示前缀明确拒绝（4xx）；5xx 是代理上游临时失败/网络问题，与网络错误一样只算本次失败，
+// 不写进 assetBlocked，否则一次 500 会让所有 release-assets 资产长期不再走前缀。
 async function probeAsset(prefix, url) {
   try {
     var res = await flux.fetch({
@@ -197,7 +205,11 @@ async function probeAsset(prefix, url) {
       headers: { 'user-agent': USER_AGENT, range: 'bytes=0-0' },
     });
     var status = res && typeof res.status === 'number' ? res.status : 0;
-    return { ok: status > 0 && status < 400, rejected: status >= 400, status: status };
+    return {
+      ok: status > 0 && status < 400,
+      rejected: status >= 400 && status < 500,
+      status: status,
+    };
   } catch (err) {
     return { ok: false, rejected: false, status: 0, reason: errorText(err) };
   }
@@ -245,20 +257,23 @@ globalThis.resolve = async function (ctx) {
       var assetPrefix = chosen || configured[0] || '';
       if (!assetPrefix || alreadyPrefixed(target.url, [assetPrefix])) return { url: target.url };
       var blocked = assetBlockMap(cache);
-      if (blocked && blocked[normalizePrefixKey(assetPrefix)] === true) return { url: target.url };
+      // 阻塞也按同一阈值过期：过期后再试一次，避免一次偶然的 403 永久拉黑前缀。
+      if (!isStale(blocked && blocked[normalizePrefixKey(assetPrefix)], intervalMin)) {
+        return { url: target.url };
+      }
       var assetProbe = await probeAsset(assetPrefix, target.url);
       if (assetProbe.ok) return { url: joinPrefix(assetPrefix, target.url) };
       if (assetProbe.rejected) {
         var blockedCache = cache && typeof cache === 'object' ? cache : {};
         if (!assetBlockMap(blockedCache)) blockedCache.assetBlocked = {};
-        blockedCache.assetBlocked[normalizePrefixKey(assetPrefix)] = true;
+        blockedCache.assetBlocked[normalizePrefixKey(assetPrefix)] = Date.now();
         await writeCache(blockedCache);
       }
       return { url: target.url };
     }
 
     var checkedAt = Number(cache && cache.checkedAt) || 0;
-    var stale = !checkedAt || Date.now() - checkedAt > intervalMin * 2 * 60000;
+    var stale = isStale(checkedAt, intervalMin);
     if (stale) {
       var candidates = [];
       function addCandidate(value) {

@@ -261,10 +261,78 @@ test('签名资产 URL 前缀返回 403 时直连，best/order/failed 不变，�
   assert.equal(cache.best, 'https://p.example');
   assert.deepEqual(cache.order, ['https://p.example']);
   assert.deepEqual(cache.failed, []);
-  assert.deepEqual(cache.assetBlocked, { 'https://p.example': true });
+  const blockedAt = cache.assetBlocked['https://p.example'];
+  assert.equal(typeof blockedAt, 'number', 'assetBlocked 记的是写入时间戳');
+  assert.ok(blockedAt > Date.now() - 60000);
 
-  // assetBlocked 命中：同样的签名 URL 不再多打请求。
+  // assetBlocked 新鲜：同样的签名 URL 不再多打请求。
   assert.equal((await resolve({ url: SIGNED_ASSET })).url, SIGNED_ASSET);
+  assert.equal(calls.length, 1);
+});
+
+test('签名资产 URL 前缀返回 500 时直连，不写 assetBlocked', async () => {
+  const { resolve, calls, store } = loadResolver({
+    config: { prefixes: ['https://p.example'] },
+    storage: withCache('https://p.example', ['https://p.example']),
+    fetchImpl: async () => ({ status: 500, headers: {}, body: '', truncated: false }),
+  });
+
+  assert.equal((await resolve({ url: SIGNED_ASSET })).url, SIGNED_ASSET);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, 'https://p.example/' + SIGNED_ASSET);
+
+  const cache = JSON.parse(store.get('prefixes:v1'));
+  assert.equal(cache.assetBlocked, undefined, '5xx 不是拒绝，不能拉黑前缀');
+  assert.equal(cache.best, 'https://p.example');
+  assert.deepEqual(cache.order, ['https://p.example']);
+  assert.deepEqual(cache.failed, []);
+
+  // 下一次仍会尝试前缀：上游 500 是临时的。
+  assert.equal((await resolve({ url: SIGNED_ASSET })).url, SIGNED_ASSET);
+  assert.equal(calls.length, 2);
+});
+
+test('assetBlocked 超过 10 分钟后过期，重新尝试前缀', async () => {
+  const staleAt = Date.now() - 11 * 60000;
+  const { resolve, calls, store } = loadResolver({
+    config: { prefixes: ['https://p.example'] },
+    storage: {
+      'prefixes:v1': JSON.stringify({
+        best: 'https://p.example',
+        order: ['https://p.example'],
+        checkedAt: Date.now(),
+        failed: [],
+        reasons: {},
+        assetBlocked: { 'https://p.example': staleAt },
+      }),
+    },
+    fetchImpl: async () => ({ status: 206, headers: {}, body: '', truncated: false }),
+  });
+
+  assert.equal((await resolve({ url: SIGNED_ASSET })).url, 'https://p.example/' + SIGNED_ASSET);
+  assert.equal(calls.length, 1, '过期后必须重新探测前缀');
+  assert.equal(calls[0].url, 'https://p.example/' + SIGNED_ASSET);
+  // 探测成功后不再改写 assetBlocked，过期条目原样留着。
+  assert.deepEqual(JSON.parse(store.get('prefixes:v1')).assetBlocked, { 'https://p.example': staleAt });
+});
+
+test('旧版的布尔 assetBlocked 没有时间戳，按过期处理（不再永久拉黑）', async () => {
+  const { resolve, calls } = loadResolver({
+    config: { prefixes: ['https://p.example'] },
+    storage: {
+      'prefixes:v1': JSON.stringify({
+        best: 'https://p.example',
+        order: ['https://p.example'],
+        checkedAt: Date.now(),
+        failed: [],
+        reasons: {},
+        assetBlocked: { 'https://p.example': true },
+      }),
+    },
+    fetchImpl: async () => ({ status: 206, headers: {}, body: '', truncated: false }),
+  });
+
+  assert.equal((await resolve({ url: SIGNED_ASSET })).url, 'https://p.example/' + SIGNED_ASSET);
   assert.equal(calls.length, 1);
 });
 

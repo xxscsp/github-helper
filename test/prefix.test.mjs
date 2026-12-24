@@ -163,7 +163,7 @@ test('旧 probeEnabled=false 被忽略：打开设置页仍然测速', async () 
 
 test('manifest 只剩一个设置视图，没有 settings 表单与已删字段', () => {
   const manifest = JSON.parse(fs.readFileSync(new URL('../manifest.json', import.meta.url), 'utf8'));
-  assert.equal(manifest.version, '0.2.2');
+  assert.equal(manifest.version, '0.2.3');
   assert.equal(manifest.settings, undefined, '宿主设置表单已移除');
   const settingsViews = manifest.contributes.views.filter((view) => view.location === 'settings');
   assert.equal(settingsViews.length, 1);

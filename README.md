@@ -12,7 +12,7 @@ FluxDown 插件：关键词搜索 GitHub 仓库，或直接粘贴仓库地址读
 - 事件只同步更新状态并立即重绘，网络请求放到 0 ms 定时器；搜索加载时结果表显示「正在加载第 N 页…」占位行，详情加载与切换标签时显示资产加载占位，按钮同时禁用。
 - 请求失败（`status 0`，含 10 秒超时）会立即自动重试一次；搜索错误用「请求失败」callout 展示，耗时写入状态行。
 - 缓存为空或过期时，`resolve.js` 会按 `cfg:v1` 的前缀顺序最多试前 2 个前缀（`Range: bytes=0-0`），成功即改写并写回缓存，都失败则直连；配置里已删除的前缀即使还在旧缓存里也不再使用。
-- 浏览器扩展上报的 `release-assets.githubusercontent.com` 签名直链也会接管，但先试后改：URL 的 query 里出现 `sig=` 或 `se=` 即视为签名资产，官方 CDN 的签名在 query 里（`sig`/`se`/`jwt`），改写时原样保留。签名资产只对当前前缀（`best`，没有则 `order` 第一个）发一次 `GET + Range: bytes=0-0`，`0 < status < 400`（200/206/416 都算通过）才改写；否则本次直连；只有前缀明确拒绝（4xx/5xx，网络错误不算）才在 `prefixes:v1` 的 `assetBlocked` 里记下该前缀（`best`/`order`/`failed` 不动、`checkedAt` 不刷新），下次同一前缀不再多打请求，设置页点「测速」会重写缓存并清掉该字段。`media.githubusercontent.com` 等不带签名的直链照旧直接改写；普通 GitHub 下载路径不额外请求。
+- 浏览器扩展上报的 `release-assets.githubusercontent.com` 签名直链也会接管，但先试后改：URL 的 query 里出现 `sig=` 或 `se=` 即视为签名资产，官方 CDN 的签名在 query 里（`sig`/`se`/`jwt`），改写时原样保留。签名资产只对当前前缀（`best`，没有则 `order` 第一个）发一次 `GET + Range: bytes=0-0`，`0 < status < 400`（200/206/416 都算通过）才改写；否则本次直连；只有前缀明确拒绝（4xx；5xx 是代理上游临时失败、网络错误同样不算拒绝）才在 `prefixes:v1` 的 `assetBlocked` 里按前缀记下写入时间，10 分钟（2 个探测间隔，与缓存 stale 同一阈值）内同一前缀不再多打请求，超时后重新试一次；旧版本写入的布尔值没有时间戳，按已过期处理。写阻塞时 `best`/`order`/`failed` 不动、`checkedAt` 不刷新；设置页点「测速」会重写缓存并清掉该字段。`media.githubusercontent.com` 等不带签名的直链照旧直接改写；普通 GitHub 下载路径不额外请求。
 - 插件声明 resolver 匹配 `github.com` / `codeload.github.com` / `raw.githubusercontent.com` / `objects.githubusercontent.com` / `gist.githubusercontent.com` / `release-assets.githubusercontent.com` / `media.githubusercontent.com`，与 GitHub 加速类插件争用同一批 URL，只能启用其中一个。
 - 权限为 `tasks`（`flux.tasks.create`）与 `background`（daemon 启动时载入探测缓存；不发起网络探测）。
 
@@ -35,7 +35,7 @@ FluxDown 插件：关键词搜索 GitHub 仓库，或直接粘贴仓库地址读
 
 - `manifest.json`：identity、版本、视图/命令声明（设置页由 `id: "settings"`、`location: "settings"` 的视图提供，没有 `settings[]` 表单）。
 - `main.js`：classic script（不能用 `import` / `export`）。宿主求值一次，顶层通过 `flux.ui.view`、`flux.commands.register` 注册；输入分类函数挂在 `globalThis.classifyGitHubInput`，测试可直接调用。
-- `resolve.js`：classic script，挂载 `globalThis.resolve`。读 `cfg:v1` 与 `prefixes:v1` 缓存；缓存空/过期时最多探测前 2 个前缀并写回；签名资产 URL（`release-assets` + `sig=`/`se=`）只试当前前缀一次，失败直连并写 `assetBlocked`；命中下载型路径才改写，其他 GitHub 路径返回 `null`。
+- `resolve.js`：classic script，挂载 `globalThis.resolve`。读 `cfg:v1` 与 `prefixes:v1` 缓存；缓存空/过期时最多探测前 2 个前缀并写回；签名资产 URL（`release-assets` + `sig=`/`se=`）只试当前前缀一次，4xx 直连并写 `assetBlocked`（带时间戳、10 分钟后过期），5xx 与网络错误只算本次失败；命中下载型路径才改写，其他 GitHub 路径返回 `null`。
 - QuickJS 没有 `URL`、`URLSearchParams`、`TextEncoder`、`setTimeout`、`fetch`、`Intl`；网络用 `flux.fetch`，定时器只存在于 `main` 的 `flux.timers`，resolver 沙箱没有定时器。
 - 配置在 `main` 的 `configState`（`flux.storage` 的 `cfg:v1`），所有写入走 `saveConfig(patch)`；`resolve.js` 单独读 `cfg:v1`，不要依赖 `flux.settings`。
 - 视图节点只使用文档确认的 kind/prop；所有交互节点都有 `key`，`render` 捕获异常后返回错误卡片，不会白屏。
@@ -46,7 +46,7 @@ FluxDown 插件：关键词搜索 GitHub 仓库，或直接粘贴仓库地址读
 
 ```sh
 npm test                 # node --test，注入假 flux，不联网
-npm run pack             # 生成 dist/github-helper-0.2.2.fxplug（manifest.json / main.js / resolve.js 在包根）
+npm run pack             # 生成 dist/github-helper-0.2.3.fxplug（manifest.json / main.js / resolve.js 在包根）
 npm run validate         # npx --package fluxdown-plugin-sdk fluxdown-plugin validate .
 ```
 
